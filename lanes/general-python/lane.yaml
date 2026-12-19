@@ -1,0 +1,5 @@
+name: general-python
+title: General Python
+description: Default multipurpose lane for Python projects. Checks syntax, scans for hardcoded secrets, and runs pytest when tests exist.
+version: 0.1.0
+tags: [python, general, multipurpose]

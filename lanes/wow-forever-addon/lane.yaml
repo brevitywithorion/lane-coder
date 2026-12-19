@@ -1,0 +1,5 @@
+name: wow-forever-addon
+title: WoW Forever Addon
+description: Specialized plugin example that reviews WoW Forever (Midnight 12.1 engine, Interface 16001) addon structure and pipelines with 11 hard rules (WOW001 to WOW011) plus advisory policy warnings (WOWP) inspired by EllesmereUI CONTRIBUTING.md.
+version: 0.2.0
+tags: [lua, addon, wow-forever, plugin-example]

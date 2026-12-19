@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: SampleAddon
+## Author: Orion Wills
+## Version: 0.1.0
+## Notes: Demo addon showing WoW Forever pipeline structure.
+## SavedVariables: SampleAddonDB
+
+Data.lua
+Core.lua
+UI.lua

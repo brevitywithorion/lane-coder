@@ -1,0 +1,114 @@
+{
+  "lane": "general-python",
+  "provider": "mock",
+  "model": "mock-deterministic-v1",
+  "workspace": "/tmp/lane-coder-demo/general-python",
+  "task": "Review the project and fix every lane finding.",
+  "started_at": "2026-12-19T14:26:04+00:00",
+  "finished_at": "2026-12-19T14:26:04+00:00",
+  "status": "completed",
+  "final_answer": "Completed task in lane 'general-python'. All structural and pipeline checks pass (0 errors).",
+  "steps": [
+    {
+      "step": 1,
+      "assistant_text": "Inspecting workspace layout and running lane review checks.",
+      "tool_calls": [
+        {
+          "id": "mock_1",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          }
+        },
+        {
+          "id": "mock_2",
+          "name": "review_project",
+          "arguments": {}
+        }
+      ],
+      "tool_results": [
+        {
+          "tool_call_id": "mock_1",
+          "name": "list_files",
+          "ok": true,
+          "output": "[\n  \"README.md\",\n  \"app.py\"\n]"
+        },
+        {
+          "tool_call_id": "mock_2",
+          "name": "review_project",
+          "ok": true,
+          "output": "{\n  \"lane\": \"general-python\",\n  \"workspace\": \"/tmp/lane-coder-demo/general-python\",\n  \"passed\": false,\n  \"error_count\": 1,\n  \"warning_count\": 0,\n  \"checks_run\": [\n    \"PY001\",\n    \"PY002\",\n    \"PY003\"\n  ],\n  \"findings\": [\n    {\n      \"rule_id\": \"PY001\",\n      \"severity\": \"error\",\n      \"file\": \"app.py\",\n      \"message\": \"Python syntax error: expected ':'\",\n      \"line\": 4,\n      \"fix_hint\": \"Fix the syntax error (missing colon, bracket, or indentation) and re-run the review.\"\n    }\n  ]\n}"
+        }
+      ]
+    },
+    {
+      "step": 2,
+      "assistant_text": "Found 1 issue(s). Reading app.py to prepare a minimal fix.",
+      "tool_calls": [
+        {
+          "id": "mock_3",
+          "name": "read_file",
+          "arguments": {
+            "path": "app.py"
+          }
+        }
+      ],
+      "tool_results": [
+        {
+          "tool_call_id": "mock_3",
+          "name": "read_file",
+          "ok": true,
+          "output": "   1 | \"\"\"Tiny calculator helpers.\"\"\"\n   2 | \n   3 | \n   4 | def add(a, b)\n   5 |     return a + b\n   6 | \n   7 | \n   8 | def multiply(a, b):\n   9 |     return a * b\n  10 | \n  11 | \n  12 | if __name__ == \"__main__\":\n  13 |     print(add(2, 3), multiply(2, 3))"
+        }
+      ]
+    },
+    {
+      "step": 3,
+      "assistant_text": "Applying 1 targeted fix(es) for lane 'general-python'.",
+      "tool_calls": [
+        {
+          "id": "mock_fix_py",
+          "name": "edit_file",
+          "arguments": {
+            "path": "app.py",
+            "old_str": "def add(a, b)\n    return a + b",
+            "new_str": "def add(a, b):\n    return a + b"
+          }
+        }
+      ],
+      "tool_results": [
+        {
+          "tool_call_id": "mock_fix_py",
+          "name": "edit_file",
+          "ok": true,
+          "output": "Updated app.py."
+        }
+      ]
+    },
+    {
+      "step": 4,
+      "assistant_text": "Re-running lane structural review to verify all fixes.",
+      "tool_calls": [
+        {
+          "id": "mock_recheck",
+          "name": "review_project",
+          "arguments": {}
+        }
+      ],
+      "tool_results": [
+        {
+          "tool_call_id": "mock_recheck",
+          "name": "review_project",
+          "ok": true,
+          "output": "{\n  \"lane\": \"general-python\",\n  \"workspace\": \"/tmp/lane-coder-demo/general-python\",\n  \"passed\": true,\n  \"error_count\": 0,\n  \"warning_count\": 0,\n  \"checks_run\": [\n    \"PY001\",\n    \"PY002\",\n    \"PY003\"\n  ],\n  \"findings\": []\n}"
+        }
+      ]
+    },
+    {
+      "step": 5,
+      "assistant_text": "Completed task in lane 'general-python'. All structural and pipeline checks pass (0 errors).",
+      "tool_calls": [],
+      "tool_results": []
+    }
+  ]
+}
