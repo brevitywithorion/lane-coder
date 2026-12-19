@@ -137,7 +137,9 @@ def test_wow_manifest_variants_and_conditions_do_not_false_fail(tmp_path: Path):
     assert "WOW001" not in rules(report) and "WOW002" not in rules(report), report.format_text()
 
     mainline_only = _write_addon(tmp_path / "mainline", {"Demo_Mainline.toc": "## Interface: 120107\nCore.lua\n", "Core.lua": "local x = 1\n"})
-    assert "WOW001" in rules(review(mainline_only))
+    # _Mainline.toc loads on WoW Forever, but Interface 120107 is not a Forever interface (WOW002).
+    mainline_rules = rules(review(mainline_only))
+    assert "WOW001" not in mainline_rules and "WOW002" in mainline_rules
 
     mismatch = _write_addon(tmp_path / "mismatch", {
         "Demo.toc": "## Interface: 16001\nCore.lua\nUI.lua\n",

@@ -150,7 +150,7 @@ Hard rules (errors, any one fails the review):
 
 | Rule | Check |
 | --- | --- |
-| WOW001 | Manifest validity: plain, `_Camelot`, `_Forever`, and `_Mainline` `.toc` names are valid; library manifests are ignored; at least one top-level manifest loads on Forever; load conditions, `\` separators, and `..\` paths are handled; plain and `_Camelot` / `_Forever` file lists must agree. |
+| WOW001 | Manifest validity: plain, `_Camelot`, `_Forever`, and `_Mainline` `.toc` names are valid; library manifests are ignored; at least one top-level manifest loads on Forever (plain, `_Camelot`, `_Forever`, or `_Mainline`); load conditions, `\` separators, and `..\` paths are handled; plain and `_Camelot` / `_Forever` file lists must agree. |
 | WOW002 | Forever-targeted manifests include `16001` or `16002`, alone or in a comma-separated list. |
 | WOW003 | Every `.lua` file compiles with `luac5.1`; files are read safely even when not UTF-8. |
 | WOW004 | No unprotected `#hwevent` auction calls, no scripted `:Click()` on Blizzard frames, no taint-prone Blizzard panel calls. |

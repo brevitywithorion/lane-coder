@@ -21,7 +21,8 @@ SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".tools", "node_modules"}
 LIB_DIRS = {"libs", "lib", "external", "externals", "embeds"}
 FLAVOR_SUFFIXES = ("_Camelot", "_Forever", "_Mainline", "_Vanilla", "_Classic", "_TBC", "_Wrath",
                    "_Cata", "_Mists", "_Standard")
-FOREVER_FLAVORS = {"base", "Camelot", "Forever"}
+# The WoW Forever client reports itself as Mainline, so it loads <Name>_Mainline.toc.
+FOREVER_FLAVORS = {"base", "Camelot", "Forever", "Mainline"}
 
 HARD_RULES = [f"WOW{i:03d}" for i in range(1, 13)]
 ADVISORY_RULES = [f"WOWP{i:03d}" for i in range(1, 11) if i != 7]
@@ -29,7 +30,7 @@ MAX_LUACHECK_FILES = 200
 MAX_LUACHECK_WARNINGS = 40
 
 RULE_WHY: dict[str, str] = {
-    "WOW001": "If a .toc manifest lists missing files or disagrees between flavors, the game will skip files or fail to load the addon.",
+    "WOW001": "WoW only loads an addon through a .toc manifest it recognizes. A missing manifest, a manifest for another client only, or a listed file that does not exist means files are skipped or the addon does not load at all.",
     "WOW002": "WoW Forever ignores or marks addons out of date unless the .toc Interface version includes 16001 (or 16002).",
     "WOW003": "WoW runs Lua 5.1; any syntax error stops the entire file from loading in game.",
     "WOW004": "Calling protected Blizzard actions or clicking Blizzard buttons from addon code gets blocked and triggers taint errors.",
@@ -37,20 +38,23 @@ RULE_WHY: dict[str, str] = {
     "WOW006": "Companion scripts with mismatched paths, missing schemas, or broken output silently break the sync pipeline.",
     "WOW007": "WoW Forever secret values cannot be compared or used in math directly; doing so throws an immediate Lua error in combat.",
     "WOW008": "Using removed legacy globals causes nil-call crashes in WoW Forever where those functions were moved to C_ namespaces.",
-    "WOW009": "Combat log event payloads in WoW Forever must be read with CombatLogGetCurrentEventInfo() or the data will be empty.",
+    "WOW009": "On WoW Forever the combat log never reaches addons: COMBAT_LOG_EVENT_UNFILTERED delivers nothing and CombatLogGetCurrentEventInfo() is not available, so this code gets no data or errors. Use C_DamageMeter or the UNIT_COMBAT event instead.",
     "WOW010": "Checking for Mainline or wrong Classic project IDs makes Forever-only code paths never run or load the wrong branch.",
     "WOW011": "Player names can include or omit realm suffixes; assuming one format causes missing lookups and broken grouping.",
     "WOW012": "A fatal Lua static-analysis error means the code has an invalid construct that will fail at load or runtime.",
-    "WOWP001": "Non-UTF-8 files or stray BOM bytes can display garbled text or confuse older Lua loaders.",
-    "WOWP002": "Large unguarded work in hot update loops can cause frame-rate stutters during gameplay.",
-    "WOWP003": "Leaking variables into the global namespace can clash with Blizzard UI or other addons.",
+    "WOWP001": "WoW runs Lua 5.1, which does not support goto or ::labels::, so a file that uses them fails to compile and never loads.",
+    "WOWP002": "Non-ASCII punctuation such as em dashes, en dashes, and curly quotes can turn into garbled characters when files are packaged or shown in game, so plain ASCII punctuation is safer.",
+    "WOWP003": "An OnUpdate handler runs on every frame, so polling there uses CPU and can hurt frame rate even when nothing changed. Event-driven updates only run when something actually happens.",
     "WOWP004": "Registering an event that does not exist in this client version raises a Lua error unless guarded.",
     "WOWP005": "Classic tooltip hooks are deprecated in newer clients; TooltipDataProcessor is the reliable replacement.",
     "WOWP006": "Lua 5.1 hard-caps each function or file chunk at 200 local variables; exceeding it fails to compile.",
-    "WOWP008": "Hardcoded paths or debug leftovers can break for other players or spam chat.",
+    "WOWP008": "A UTF-8 BOM at the start of a file can make Lua 5.1 reject it as a syntax error, and non-UTF-8 bytes can show up as garbled text in game.",
     "WOWP009": "Sharing Blizzard's StaticPopup pool can taint default dialogs or collide with other addons.",
     "WOWP010": "Undefined globals, typos, or unused variables often point to silent bugs where a function or variable was misspelled.",
 }
+
+MISSING_LIBRARY_WHY = ("A library file listed in the manifest is missing from this folder. Packagers often add "
+                      "library folders later, but if the library is still missing when the game loads the addon, it errors.")
 
 PROTECTED_CALLS = [
     "C_AuctionHouse.PlaceBid",
@@ -320,7 +324,7 @@ def check_manifests(root: Path) -> list[Finding]:
     if not tocs:
         return [Finding("WOW001", "error", ".",
                         "No addon .toc manifest found (library .toc files are ignored).",
-                        fix_hint="Add <Name>.toc, or a <Name>_Camelot.toc / <Name>_Forever.toc for WoW Forever.")]
+                        fix_hint="Add <Name>.toc, or a <Name>_Camelot.toc, <Name>_Forever.toc, or <Name>_Mainline.toc for WoW Forever.")]
     groups: dict[tuple[Path, str], dict[str, Path]] = {}
     for toc in tocs:
         base, flavor = toc_flavor(toc)
@@ -358,14 +362,15 @@ def check_manifests(root: Path) -> list[Finding]:
                     if any(part in LIB_DIRS for part in parts):
                         findings.append(Finding("WOWP008", "warning", rel, line=idx,
                                                 message=(f"{toc.name} lists library file {entry}, which is not in this folder "
-                                                         "(library folders are often supplied by the packager).")))
+                                                         "(library folders are often supplied by the packager)."),
+                                                why_it_matters=MISSING_LIBRARY_WHY))
                         continue
                     findings.append(Finding("WOW001", "error", rel, line=idx,
                                             message=f"{toc.name} lists {entry}, which does not exist."))
     if not loads_on_forever:
         findings.append(Finding("WOW001", "error", ".",
                                 "No top-level manifest loads on WoW Forever (only flavor manifests for other clients were found).",
-                                fix_hint="Add <Name>.toc, <Name>_Camelot.toc, or <Name>_Forever.toc."))
+                                fix_hint="Add <Name>.toc, <Name>_Camelot.toc, <Name>_Forever.toc, or <Name>_Mainline.toc."))
     return findings
 
 
@@ -474,77 +479,77 @@ def check_lua_syntax(root: Path) -> list[Finding]:
     return [f for f in results if f is not None]
 
 
-WOW_READ_GLOBALS: tuple[str, ...] = (
-    # Core C_ namespaces
-    "C_AddOns", "C_AuctionHouse", "C_Calendar", "C_ChatInfo", "C_Container",
-    "C_CurrencyInfo", "C_CVar", "C_DateAndTime", "C_EquipmentSet", "C_EventUtils",
-    "C_FriendList", "C_GossipInfo", "C_GuildInfo", "C_Item", "C_Map", "C_MountJournal",
-    "C_PartyInfo", "C_PetJournal", "C_PvP", "C_QuestLog", "C_Reputation", "C_Sound",
-    "C_Spell", "C_Texture", "C_Timer", "C_TooltipInfo", "C_TradeSkillUI",
-    "C_UnitAuras", "C_VoiceChat",
-    # Core UI and frames
-    "CreateFrame", "UIParent", "WorldFrame", "GameTooltip", "ItemRefTooltip",
-    "DEFAULT_CHAT_FRAME", "ChatFrame1", "ChatTypeInfo", "SlashCmdList",
-    "hash_SlashCmdList", "StaticPopupDialogs", "StaticPopup_Show", "StaticPopup_Hide",
-    "UISpecialFrames", "BackdropTemplateMixin", "Settings", "MenuUtil", "EventRegistry",
-    "TooltipDataProcessor", "InterfaceOptionsFrame_OpenToCategory", "UIDropDownMenu_Initialize",
-    "UIDropDownMenu_AddButton", "UIDropDownMenu_CreateInfo", "UIDropDownMenu_SetSelectedValue",
-    "UIDropDownMenu_SetWidth", "ToggleDropDownMenu", "EasyMenu",
-    "GameFontNormal", "GameFontNormalSmall", "GameFontNormalLarge",
-    "GameFontHighlight", "GameFontHighlightSmall", "GameFontDisable",
-    # Utilities and mixins
-    "hooksecurefunc", "securecall", "issecurevariable", "forceinsecure",
-    "wipe", "twipe", "tinsert", "tremove", "tContains", "tInvert", "CopyTable",
-    "strsplit", "strtrim", "strjoin", "strconcat", "format", "strmatch", "strfind",
-    "strgsub", "strsub", "strlen", "strlower", "strupper",
-    "Mixin", "CreateFromMixins", "Enum", "LibStub", "ColorMixin", "CreateColor",
-    "Vector2D", "CreateVector2D", "ItemLocation", "PlayerLocation",
-    "BreakUpLargeNumbers", "SecondsToTime", "AbbreviateNumbers", "Ambiguate",
-    "debugstack", "geterrorhandler", "seterrorhandler", "getglobal", "setglobal",
-    "ReloadUI", "PlaySound", "PlaySoundFile", "SOUNDKIT", "RunScript", "bit",
-    "ceil", "floor", "abs", "min", "max", "mod", "random", "sqrt", "sin", "cos",
-    "tan", "deg", "rad", "exp", "log", "log10", "frexp", "ldexp", "fmod", "atan",
-    "atan2", "asin", "acos", "time", "date",
-    # Time, combat, and state
-    "GetTime", "GetTickTime", "GetServerTime", "InCombatLockdown", "IsInInstance",
-    "IsInRaid", "IsInGroup", "IsShiftKeyDown", "IsControlKeyDown", "IsAltKeyDown",
-    "CombatLogGetCurrentEventInfo", "GetPlayerInfoByGUID",
-    # Units, groups, and realm
-    "UnitName", "UnitFullName", "UnitExists", "UnitGUID", "UnitClass", "UnitRace",
-    "UnitLevel", "UnitHealth", "UnitHealthMax", "UnitPower", "UnitPowerMax",
-    "UnitPowerType", "UnitIsDead", "UnitIsDeadOrGhost", "UnitIsGhost",
-    "UnitIsConnected", "UnitIsPlayer", "UnitIsFriend", "UnitIsEnemy", "UnitIsUnit",
-    "UnitAffectingCombat", "UnitCastingInfo", "UnitChannelInfo", "UnitAura",
-    "UnitBuff", "UnitDebuff", "UnitReaction", "UnitClassification",
-    "UnitGroupRolesAssigned", "UnitInParty", "UnitInRaid", "GetNumGroupMembers",
-    "GetNumSubgroupMembers", "GetRealmName", "GetNormalizedRealmName", "GetBuildInfo",
-    "GetLocale",
-    # Addons, items, spells, bags, CVars, chat
-    "GetAddOnMetadata", "GetAddOnInfo", "GetNumAddOns", "IsAddOnLoaded", "LoadAddOn",
-    "GetItemInfo", "GetItemInfoInstant", "GetItemCount", "GetItemIcon",
-    "GetItemQualityColor", "GetSpellInfo", "GetSpellTexture", "GetSpellCooldown",
-    "GetSpellLink", "GetInventoryItemLink", "GetInventoryItemID",
-    "GetInventorySlotInfo", "GetContainerNumSlots", "GetContainerItemLink",
-    "GetContainerItemInfo", "GetMoney", "GetCoinTextureString", "GetCVar",
-    "GetCVarBool", "SetCVar", "SendChatMessage", "SendAddonMessage",
-    "RegisterAddonMessagePrefix",
-    # Colors and constants
-    "RAID_CLASS_COLORS", "CUSTOM_CLASS_COLORS", "ITEM_QUALITY_COLORS",
-    "NORMAL_FONT_COLOR", "HIGHLIGHT_FONT_COLOR", "RED_FONT_COLOR",
-    "GREEN_FONT_COLOR", "GRAY_FONT_COLOR", "FONT_COLOR_CODE_CLOSE",
-    "WOW_PROJECT_ID", "WOW_PROJECT_MAINLINE", "WOW_PROJECT_CLASSIC",
-    "WOW_PROJECT_BURNING_CRUSADE_CLASSIC", "WOW_PROJECT_WRATH_CLASSIC",
-    "WOW_PROJECT_CATACLYSM_CLASSIC", "LE_EXPANSION_LEVEL_CURRENT",
-    "MAX_RAID_MEMBERS", "MAX_PARTY_MEMBERS", "NUM_BAG_SLOTS",
-    "INVSLOT_HEAD", "INVSLOT_NECK", "INVSLOT_SHOULDER", "INVSLOT_CHEST",
-    "INVSLOT_WAIST", "INVSLOT_LEGS", "INVSLOT_FEET", "INVSLOT_WRIST",
-    "INVSLOT_HAND", "INVSLOT_FINGER1", "INVSLOT_FINGER2", "INVSLOT_TRINKET1",
-    "INVSLOT_TRINKET2", "INVSLOT_BACK", "INVSLOT_MAINHAND", "INVSLOT_OFFHAND",
-    "INVSLOT_RANGED",
-)
+def _load_wow_read_globals() -> tuple[str, ...]:
+    """Blizzard globals from wow_globals.txt next to this file (comments and blanks skipped)."""
+    path = Path(__file__).resolve().with_name("wow_globals.txt")
+    names: list[str] = []
+    seen: set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        name = raw.split("#", 1)[0].strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return tuple(names)
+
+
+WOW_READ_GLOBALS: tuple[str, ...] = _load_wow_read_globals()
 
 _GLOBAL_DEF_RE = re.compile(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\()")
+_GLOBAL_FUNC_RE = re.compile(r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*[.:(]")
+_G_DOT_ASSIGN_RE = re.compile(r"(?<![\w.])_G\.([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)")
+_G_KEY_ASSIGN_RE = re.compile(r"""(?<![\w.])_G\[\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]\s*=(?!=)""")
+_G_VAR_ASSIGN_RE = re.compile(r"(?<![\w.])_G\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]\s*=(?!=)")
+_LOCAL_STR_RE = re.compile(r"""\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(['"])([A-Za-z_][A-Za-z0-9_]*)\2""")
+_SLASH_DEF_RE = re.compile(r"(?<![\w.])(SLASH_[A-Za-z0-9_]*?\d+)\s*=(?!=)")
+_XML_NAME_RE = re.compile(r"""<(Frame|Button|CheckButton|EditBox|ScrollFrame|ScrollingMessageFrame|Slider|StatusBar|"""
+                          r"""GameTooltip|Cooldown|Model|PlayerModel|DressUpModel|TabardModel|MessageFrame|SimpleHTML|"""
+                          r"""ColorSelect|MovieFrame|Browser|Font|FontString|Texture|AnimationGroup|Ui)\b([^>]*)>""",
+                          re.IGNORECASE | re.DOTALL)
+_XML_NAME_ATTR_RE = re.compile(r"""\bname\s*=\s*(['"])([^'"]+)\1""")
+_XML_VIRTUAL_RE = re.compile(r"""\bvirtual\s*=\s*(['"])true\1""", re.IGNORECASE)
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_LUA_KEYWORDS = {"if", "for", "while", "repeat", "until", "elseif", "else", "end", "do", "then", "function"}
 _LUACHECK_LINE_RE = re.compile(r"^(.+?):(\d+):\d+:\s*\(([EW]\d+)\)\s*(.+)$")
+
+
+def _extract_addon_globals(root: Path, sources: dict[str, list[str]]) -> list[str]:
+    """Globals the addon itself defines: SavedVariables, global assignments and functions,
+    _G.Name / _G["Name"] / _G[localString] writes, SLASH_* command names, and XML named objects."""
+    names: set[str] = set(toc_saved_variables(find_tocs(root)))
+    for lines in sources.values():
+        code = code_lines(lines)
+        local_strings: dict[str, str] = {}
+        for line in code:
+            for m in _LOCAL_STR_RE.finditer(line):
+                local_strings[m.group(1)] = m.group(3)
+        for line in code:
+            stripped = line.lstrip()
+            if not stripped.startswith("local ") and not stripped.startswith("return "):
+                m = _GLOBAL_DEF_RE.match(stripped)
+                if m and m.group(1) not in _LUA_KEYWORDS:
+                    names.add(m.group(1))
+            m = _GLOBAL_FUNC_RE.match(line)
+            if m:
+                names.add(m.group(1))
+            names.update(m.group(1) for m in _G_DOT_ASSIGN_RE.finditer(line))
+            names.update(m.group(2) for m in _G_KEY_ASSIGN_RE.finditer(line))
+            for m in _G_VAR_ASSIGN_RE.finditer(line):
+                if m.group(1) in local_strings:
+                    names.add(local_strings[m.group(1)])
+            names.update(_SLASH_DEF_RE.findall(line))
+    # XML files, including files under embedded library folders, can create named global frames.
+    for path, rel in _iter_files(root):
+        if path.suffix.lower() != ".xml":
+            continue
+        text = _read(path)
+        for m in _XML_NAME_RE.finditer(text):
+            attrs = m.group(2)
+            if _XML_VIRTUAL_RE.search(attrs):
+                continue
+            nm = _XML_NAME_ATTR_RE.search(attrs)
+            if nm and "$" not in nm.group(2) and _IDENT_RE.match(nm.group(2)):
+                names.add(nm.group(2))
+    return sorted(names)
 
 
 def find_luacheck() -> str | None:
@@ -554,21 +559,6 @@ def find_luacheck() -> str | None:
         if resolved:
             return resolved
     return shutil.which("luacheck")
-
-
-def _extract_addon_globals(root: Path, sources: dict[str, list[str]]) -> list[str]:
-    names: set[str] = set(toc_saved_variables(find_tocs(root)))
-    for lines in sources.values():
-        for line in code_lines(lines):
-            stripped = line.lstrip()
-            if stripped.startswith("local ") or stripped.startswith("return "):
-                continue
-            m = _GLOBAL_DEF_RE.match(stripped)
-            if m:
-                ident = m.group(1)
-                if ident not in ("if", "for", "while", "repeat", "until", "elseif", "else", "end", "do", "then", "function"):
-                    names.add(ident)
-    return sorted(names)
 
 
 def check_luacheck(root: Path) -> list[Finding]:
