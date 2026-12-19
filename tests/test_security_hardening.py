@@ -6,9 +6,7 @@ import io
 import json
 import os
 import socket
-import stat
 import subprocess
-import sys
 import threading
 import time
 import urllib.error
