@@ -869,6 +869,40 @@ def _sv_or_default(text: str, name: str, spans: list[int] | None = None) -> bool
     return False
 
 
+def _sv_only_nil_resets(sources: dict[str, list[str]], name: str) -> bool:
+    """True when every literal code use of the SavedVariables name is a 'Name = nil' reset."""
+    esc = re.escape(name)
+    use_re = re.compile(r"(?<![\w.\"'\]])(" + esc + r")\b(?![\"'])")
+    nil_re = re.compile(r"(?<![\w.:\]])" + esc + r"\s*=\s*nil\s*;?\s*$")
+    seen = False
+    for lines in sources.values():
+        for line in lines:
+            if name not in line:
+                continue
+            if not use_re.search(line):
+                continue  # only string-literal mentions, for example the _G["Name"] key
+            if not nil_re.search(line):
+                return False
+            seen = True
+    return seen
+
+
+def _sv_dynamic_init(sources: dict[str, list[str]], all_code: str, name: str) -> bool:
+    """True when the addon reads or creates the SavedVariables table through _G[...] on ADDON_LOADED."""
+    if "ADDON_LOADED" not in all_code or "_G[" not in all_code:
+        return False
+    keys = set()
+    const_re = re.compile(r"\b(?:local\s+)?(\w+)\s*=\s*[\"']" + re.escape(name) + r"[\"']")
+    for m in const_re.finditer(all_code):
+        keys.add(m.group(1))
+    if re.search(r"_G\s*\[\s*[\"']" + re.escape(name) + r"[\"']\s*\]", all_code):
+        return True
+    for key in keys:
+        if re.search(r"_G\s*\[\s*" + re.escape(key) + r"\s*\]", all_code):
+            return True
+    return False
+
+
 def _sv_referenced(text: str, name: str, spans: list[int] | None = None) -> bool:
     """Same result as re.search(r'(?<![\\w."\\'])' + name + r'\\b(?!["\\'])', text)."""
     n = len(name)
@@ -931,6 +965,8 @@ def check_saved_variables(root: Path) -> list[Finding]:
                     break
         if not checked and not _sv_referenced(all_code, name, spans):
             continue  # only referenced dynamically (for example through _G[svName]), so no static check applies
+        if not checked and _sv_only_nil_resets(sources, name) and _sv_dynamic_init(sources, all_code, name):
+            continue  # the only literal uses are 'Name = nil' resets and the table is built through _G[...]
         if not checked:
             owner = toc_by_name.get(name, tocs)
             findings.append(Finding("WOW005", "error", owner[0].relative_to(root).as_posix() if owner else first_rel,
@@ -952,6 +988,11 @@ def check_saved_variables(root: Path) -> list[Finding]:
                     continue
                 window = "\n".join(lines[max(0, idx - 3): idx + 1])
                 if type_guard.search(window) or truthy_guard.search(window) or or_default.search(line):
+                    continue
+                # The guard can be the enclosing if header several lines above, for example
+                # if type(DB) ~= "table" then ... (nested if/else) ... DB = {} end
+                if any(type_guard.search(h) or truthy_guard.search(h)
+                       for h in _enclosing_if_headers(lines, idx - 1, stop_at_function=False, max_lines=15)):
                     continue
                 # Guarded through a local alias, e.g. local db = Name; if type(db) ~= "table" then Name = {} end
                 before = "\n".join(lines[max(0, idx - 8): idx - 1])
@@ -1024,14 +1065,112 @@ def check_companion_pipeline(root: Path) -> list[Finding]:
 
 # ---------------------------------------------------------------- Midnight 12.1 engine quirks
 
+# ---------------------------------------------------------------- block structure helpers
+
+_LUA_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"' r"|'(?:\\.|[^'\\])*'"
+    r"|\b(function|if|then|elseif|else|do|repeat|until|end|for|while)\b"
+)
+
+
+def _lua_tokens(line: str) -> list[str]:
+    """Block keywords on a comment-stripped line, in order, skipping quoted strings."""
+    return [m.group(1) for m in _LUA_TOKEN_RE.finditer(line) if m.group(1)]
+
+
+def _header_start(code: list[str], h: int, limit: int = 6) -> int:
+    """First line of an if/elseif header whose 'then' is on line h (multi-line conditions)."""
+    if re.match(r"\s*(if|elseif)\b", code[h]) or re.search(r"(^|[;\s])(if|elseif)\b", code[h]):
+        return h
+    start = h
+    while start > 0 and h - start < limit:
+        prev = code[start - 1]
+        if not prev.strip() or re.search(r"\b(then|do|end|else)\b\s*$", prev):
+            break
+        start -= 1
+        if re.match(r"\s*(if|elseif)\b", prev):
+            break
+    return start
+
+
+def _block_frames_before(code: list[str], idx: int, max_lines: int = 400) -> list[dict]:
+    """Open block frames at the start of line idx (0-based), outermost first.
+
+    Each frame: {"kind": "function"|"loop"|"repeat"|"if", "line": opener line, "branch": header
+    text of the branch currently open, "branch_kind": "if"|"elseif"|"else"}.
+    """
+    stack: list[dict] = []
+    pending_if: list[int] = []  # indexes into stack of if-frames opened but waiting for 'then'
+    start = max(0, idx - max_lines)
+    for ln in range(start, idx):
+        for kind in _lua_tokens(code[ln]):
+            if kind == "function":
+                stack.append({"kind": "function", "line": ln})
+            elif kind == "if":
+                stack.append({"kind": "if", "line": ln, "branch": "", "branch_kind": "if", "start": ln})
+                pending_if.append(len(stack) - 1)
+            elif kind == "then":
+                if pending_if:
+                    fi = pending_if.pop()
+                    s = _header_start(code, stack[fi]["line"])
+                    stack[fi]["branch"] = " ".join(l.strip() for l in code[s: ln + 1])
+            elif kind in ("elseif", "else"):
+                for frame in reversed(stack):
+                    if frame["kind"] == "if":
+                        frame["branch_kind"] = kind
+                        if kind == "else":
+                            frame["branch"] = "else"
+                        else:
+                            s = _header_start(code, ln)
+                            frame["branch"] = " ".join(l.strip() for l in code[s: ln + 1])
+                            if "then" not in frame["branch"]:
+                                frame["branch"] += " " + " ".join(l.strip() for l in code[ln + 1: ln + 4])
+                        break
+            elif kind in ("for", "while"):
+                stack.append({"kind": "loop", "line": ln, "pending_do": True})
+            elif kind == "do":
+                if stack and stack[-1]["kind"] == "loop" and stack[-1].get("pending_do"):
+                    stack[-1]["pending_do"] = False
+                else:
+                    stack.append({"kind": "loop", "line": ln})
+            elif kind == "repeat":
+                stack.append({"kind": "repeat", "line": ln})
+            elif kind in ("end", "until"):
+                if stack:
+                    stack.pop()
+                pending_if = [i for i in pending_if if i < len(stack)]
+    return stack
+
+
+def _enclosing_if_headers(code: list[str], idx: int, stop_at_function: bool = True,
+                          max_lines: int = 25) -> list[str]:
+    """Header text of each if/elseif branch enclosing line idx, innermost first.
+
+    An 'else' branch contributes nothing of its own (its condition is the negation), but outer
+    branches are still returned. Stops at the enclosing function when stop_at_function is set.
+    """
+    out: list[str] = []
+    for frame in reversed(_block_frames_before(code, idx)):
+        if idx - frame["line"] > max_lines:
+            break
+        if frame["kind"] == "function":
+            if stop_at_function:
+                break
+            continue
+        if frame["kind"] == "if" and frame["branch_kind"] in ("if", "elseif"):
+            out.append(frame["branch"])
+    return out
+
+
 def _assigned_target(line: str) -> str | None:
     m = re.match(r"\s*(?:local\s+)?([\w.]+)\s*=(?!=)\s*(.*)$", line)
     return m.group(1) if m else None
 
 
 def _operated_on(line: str, expr_re: str) -> bool:
-    """True when the expression is compared, used in math, length, boolean, concat, or indexing on the same line."""
-    ops = r"(==|~=|<=|>=|<|>|\.\.|#|\+|-|\*|/|\band\b|\bor\b|\bnot\b)"
+    """True when the expression is compared, used in math, length, boolean, or indexing on the same line."""
+    # String concatenation ".." and tostring() do not throw on secret values, so they are not listed.
+    ops = r"(==|~=|<=|>=|<|>|#|\+|-|\*|/|\band\b|\bor\b|\bnot\b)"
     if re.search(expr_re + r"\s*\)|" + expr_re, line):
         pass
     if re.search(expr_re + r"[^\n]*?\)\s*" + ops, line):
@@ -1080,8 +1219,11 @@ def check_secret_values(root: Path) -> list[Finding]:
         # Chat event arguments: inside a CHAT_MSG event branch, operating on arg/message parameters.
         if "CHAT_MSG_" in text:  # no chat event in this file, so nothing to inspect
             for idx, line in enumerate(code, start=1):
-                if not CHAT_EVENT_RE.search(line):
+                chat_event = CHAT_EVENT_RE.search(line)
+                if not chat_event:
                     continue
+                if chat_event.group(0).startswith("CHAT_MSG_ADDON"):
+                    continue  # addon-to-addon messages are not secret player chat text
                 block = code[idx - 1: idx + 8]
                 params: list[str] = []
                 fm = None
@@ -1104,6 +1246,148 @@ def check_secret_values(root: Path) -> list[Finding]:
                         continue
                     break
     return findings
+
+
+def _function_body(code: list[str], start: int, max_lines: int = 80) -> str:
+    """Text from line start to the end of its function block (approximate, keyword depth)."""
+    depth = 0
+    out: list[str] = []
+    for ln in range(start, min(len(code), start + max_lines)):
+        out.append(code[ln])
+        for kind in _lua_tokens(code[ln]):
+            if kind in ("function", "if", "do", "repeat"):
+                depth += 1
+            elif kind in ("end", "until"):
+                depth -= 1
+        if depth <= 0 and ln > start:
+            break
+        if depth <= 0 and ln == start and "end" in _lua_tokens(code[ln]):
+            break
+    return "\n".join(out)
+
+
+def _local_rhs(code: list[str], ident: str) -> list[str]:
+    """Definitions of a local name in this file: 'local function ident' bodies or 'local ident = rhs'."""
+    out: list[str] = []
+    fn = re.compile(r"\blocal\s+function\s+" + re.escape(ident) + r"\s*\(")
+    assign = re.compile(r"\blocal\s+" + re.escape(ident) + r"\s*=(?!=)\s*(.*)$")
+    for i, line in enumerate(code):
+        if ident not in line:
+            continue
+        if fn.search(line):
+            out.append(_function_body(code, i))
+            continue
+        m = assign.search(line)
+        if m:
+            rhs = m.group(1)
+            out.append(rhs)
+            # A conditional alias such as '(C_Spell and C_Spell.X) and _Wrap or X' names a local wrapper.
+            for ref in re.findall(r"\b(_\w+)\b", rhs):
+                for j, other in enumerate(code):
+                    if re.search(r"\blocal\s+function\s+" + re.escape(ref) + r"\s*\(", other):
+                        out.append(_function_body(code, j))
+    return out
+
+
+def _wrapper_is_safe(code: list[str], rhs: str, depth: int = 0) -> bool:
+    """True when a module field's value is a C_ API, a wrapper around one, or a guarded fallback."""
+    if "C_" in rhs:
+        return True
+    if depth > 2:
+        return False
+    ident = rhs.strip().rstrip(";").strip()
+    if not re.fullmatch(r"\w+", ident):
+        return False
+    for text in _local_rhs(code, ident):
+        if "C_" in text or re.search(r"\btype\s*\(\s*" + re.escape(ident), text):
+            return True
+        if _wrapper_is_safe(code, text, depth + 1):
+            return True
+    return False
+
+
+def _safe_module_wrappers(sources: dict[str, list[str]]) -> set[tuple[str, str]]:
+    """(Table, Name) pairs where Table.Name is a project polyfill for removed global Name."""
+    safe: set[tuple[str, str]] = set()
+    names = "|".join(REMOVED_GLOBALS)
+    field_fn = re.compile(r"\bfunction\s+(\w+)[.:](" + names + r")\s*\(")
+    field_assign = re.compile(r"(?<![\w.])(\w+)\.(" + names + r")\s*=(?!=)\s*(.*)$")
+    for lines in sources.values():
+        code = code_lines(lines)
+        # local mod = {}; local modName = "MikSBT"; _G[modName] = mod  =>  mod is exported as MikSBT
+        exports: dict[str, set[str]] = {}
+        consts = {}
+        for line in code:
+            m = re.match(r"\s*(?:local\s+)?(\w+)\s*=\s*[\"'](\w+)[\"']\s*$", line)
+            if m:
+                consts[m.group(1)] = m.group(2)
+        for line in code:
+            m = re.search(r"(?<![\w.])(\w+)\s*=(?!=)\s*(\w+)\s*$", line)
+            g = re.search(r"_G\s*\[\s*(?:[\"'](\w+)[\"']|(\w+))\s*\]\s*=\s*(\w+)\s*$", line)
+            if g:
+                gname = g.group(1) or consts.get(g.group(2))
+                if gname:
+                    exports.setdefault(g.group(3), set()).add(gname)
+            elif m and m.group(1) != m.group(2) and not line.strip().startswith("local"):
+                exports.setdefault(m.group(2), set()).add(m.group(1))
+        for i, line in enumerate(code):
+            m = field_fn.search(line)
+            if m:
+                table, name = m.group(1), m.group(2)
+                body = _function_body(code, i)
+                ok = "C_" in body or bool(re.search(r"\btype\s*\(\s*" + name + r"\b", body))
+            else:
+                m = field_assign.search(line)
+                if not m:
+                    continue
+                table, name, rhs = m.group(1), m.group(2), m.group(3)
+                ok = _wrapper_is_safe(code, rhs)
+            if ok:
+                safe.add((table, name))
+                for exported in exports.get(table, ()):
+                    safe.add((exported, name))
+    return safe
+
+
+def _module_alias_map(code: list[str], wrappers: set[tuple[str, str]]) -> set[str]:
+    """Removed-global names that this file rebinds to a safe project module wrapper."""
+    out: set[str] = set()
+    if not wrappers:
+        return out
+    names = "|".join(REMOVED_GLOBALS)
+    alias = re.compile(r"(?<![\w.])(" + names + r")\s*=(?!=)\s*(\w+)\.(" + names + r")\b")
+    for line in code:
+        if "=" not in line:
+            continue
+        m = alias.search(line)
+        if m and m.group(1) == m.group(3) and (m.group(2), m.group(3)) in wrappers:
+            out.add(m.group(1))
+    return out
+
+
+def _removed_guard_header(header: str, name: str) -> bool:
+    """True when an if/elseif header only runs when the removed global exists."""
+    n = re.escape(name)
+    if re.search(r"\btype\s*\(\s*" + n + r"\s*\)\s*==\s*[\"']function[\"']", header):
+        return True
+    if re.search(r"\btype\s*\(\s*" + n + r"\s*\)\s*~=\s*[\"']nil[\"']", header):
+        return True
+    if re.search(r"[\"']function[\"']\s*==\s*type\s*\(\s*" + n + r"\s*\)", header):
+        return True
+    m = re.match(r"\s*(?:if|elseif)\s+(.*)\s+then\s*$", header)
+    if not m:
+        return False
+    cond = m.group(1)
+    # Truthy test such as 'if GetSpellInfo then' or 'elseif GetSpellInfo and x then', but not 'if not GetSpellInfo'.
+    for t in re.finditer(r"(?<![.\w:])" + n + r"\b(?!\s*\()", cond):
+        before = cond[: t.start()].rstrip()
+        if before.endswith("not") and re.search(r"\bnot$", before):
+            continue
+        if "type" in cond[max(0, t.start() - 8): t.start()]:
+            continue
+        if before == "" or before.endswith(("and", "or", "(")):
+            return True
+    return False
 
 
 def _alias_map(code: list[str]) -> dict[str, bool]:
@@ -1140,20 +1424,26 @@ def _alias_map(code: list[str]) -> dict[str, bool]:
 
 def check_removed_globals(root: Path) -> list[Finding]:
     findings: list[Finding] = []
-    for rel, lines in lua_sources(root).items():
+    sources = lua_sources(root)
+    wrappers = _safe_module_wrappers(sources)
+    for rel, lines in sources.items():
         code = code_lines(lines)
         aliases = _alias_map(code)
+        module_aliases = _module_alias_map(code, wrappers)
         for idx, line in enumerate(code, start=1):
             # Every removed-global pattern needs "(", so lines without a call can skip them.
             candidates = REMOVED_GLOBAL_RES.items() if "(" in line else ()
             for name, pattern in candidates:
                 if name not in line or not pattern.search(line):
                     continue
-                if aliases.get(name):
+                if aliases.get(name) or name in module_aliases:
                     continue
                 window = "\n".join(code[max(0, idx - 3): idx])
                 guard_then, guard_if = REMOVED_GUARD_RES[name]
                 if guard_then.search(window) or guard_if.search(window):
+                    continue
+                if any(_removed_guard_header(h, name)
+                       for h in _enclosing_if_headers(code, idx - 1, stop_at_function=True, max_lines=25)):
                     continue
                 findings.append(Finding("WOW008", "error", rel, line=idx,
                                         message=f"Call to removed Classic global {name}(); it is nil on WoW Forever (Midnight 12.1 engine).",
@@ -1165,17 +1455,136 @@ def check_removed_globals(root: Path) -> list[Finding]:
     return findings
 
 
+def _static_restriction_flags(sources: dict[str, list[str]]) -> set[str]:
+    """Flag names that are set to literal true once and never changed, e.g. 'local isRestricted = true'.
+
+    Returns both the local name and any table field it is copied to ('mod.isRestricted').
+    """
+    flags: set[str] = set()
+    decl = re.compile(r"^\s*(?:local\s+)?(\w*(?:[Rr]estrict|DISABLED|[Dd]isabled)\w*)\s*=\s*true\s*;?\s*$")
+    for lines in sources.values():
+        code = code_lines(lines)
+        for line in code:
+            m = decl.match(line)
+            if not m:
+                continue
+            name = m.group(1)
+            assign_re = re.compile(r"(?<![\w.])" + re.escape(name) + r"\s*=(?!=)")
+            assigns = [l for src in sources.values() for l in code_lines(src) if assign_re.search(l)]
+            if len(assigns) != 1:
+                continue  # reassigned somewhere, so not a compile-time constant
+            flags.add(name)
+            field_re = re.compile(r"(?<![\w.])(\w+)\." + re.escape(name) + r"\s*=\s*(?:" + re.escape(name) + r"|true)\s*;?\s*$")
+            for src in sources.values():
+                for l in code_lines(src):
+                    fm = field_re.search(l)
+                    if fm:
+                        flags.add(fm.group(1) + "." + name)
+    # Also accept a table field assigned literal true directly.
+    for lines in sources.values():
+        for line in code_lines(lines):
+            m = re.match(r"^\s*(\w+)\.(\w*(?:[Rr]estrict|DISABLED|[Dd]isabled)\w*)\s*=\s*true\s*;?\s*$", line)
+            if m:
+                flags.add(m.group(1) + "." + m.group(2))
+    return flags
+
+
+def _flag_pattern(flags: set[str]) -> str:
+    return "(?:" + "|".join(re.escape(f) for f in sorted(flags, key=len, reverse=True)) + ")"
+
+
+def _returns_when_restricted(code: list[str], flags: set[str]) -> bool:
+    """True when the file has 'if <flag> ... then' followed by a return before the block ends."""
+    if not flags:
+        return False
+    fp = _flag_pattern(flags)
+    head = re.compile(r"\bif\s+(?:[\w.]+\.)?(?:" + fp + r")\b(?!\s*==\s*false)[^~]*\bthen\b|\bif\s+" + fp + r"\s+then\b")
+    for i, line in enumerate(code):
+        if not head.search(line):
+            continue
+        if re.search(r"\bnot\s+(?:[\w.]+\.)?" + fp + r"\b", line):
+            continue
+        if re.search(r"\bthen\b.*\breturn\b", line):
+            return True
+        for follow in code[i + 1: i + 6]:
+            if re.search(r"\breturn\b", follow):
+                return True
+            if re.search(r"^\s*(end|else|elseif)\b", follow):
+                break
+    return False
+
+
+def _site_guarded_by_restriction(code: list[str], idx: int, flags: set[str], registration_guarded: bool) -> bool:
+    """True when a CLEU site cannot run because a static restriction flag disables it."""
+    if not flags:
+        return False
+    fp = _flag_pattern(flags)
+    # Inside 'if not <flag> then' (or the else branch of 'if <flag> then').
+    for frame in reversed(_block_frames_before(code, idx - 1)):
+        if frame["kind"] != "if":
+            continue
+        branch = frame["branch"]
+        if frame["branch_kind"] == "else":
+            continue
+        if re.search(r"\bnot\s+(?:[\w.]+\.)?" + fp + r"\b", branch):
+            return True
+    for header in _enclosing_if_headers(code, idx - 1, stop_at_function=False, max_lines=60):
+        if re.search(r"\bnot\s+(?:[\w.]+\.)?" + fp + r"\b", header):
+            return True
+    # Earlier in the same function: 'if <flag> then return end' before this line.
+    # Check the enclosing function and any function it is nested in (a closure defined after
+    # the early return can never be created when the flag is true).
+    stack = _block_frames_before(code, idx - 1)
+    starts = [frame["line"] for frame in stack if frame["kind"] == "function"] or [0]
+    for fn_start in starts:
+        if _returns_when_restricted(code[fn_start: idx - 1], flags):
+            return True
+    # The site sits in a nested closure inside a guarded registration function, e.g. the
+    # 'attempt' callback defined after 'if mod.isRestricted then return end'.
+    if registration_guarded and _returns_when_restricted(code, flags):
+        return True
+    return False
+
+
 def check_combat_log(root: Path) -> list[Finding]:
     findings: list[Finding] = []
-    for rel, lines in lua_sources(root).items():
-        for idx, line in enumerate(code_lines(lines), start=1):
+    sources = lua_sources(root)
+    flags = _static_restriction_flags(sources)
+    codes = {rel: code_lines(lines) for rel, lines in sources.items()}
+    registrations: list[tuple[str, int]] = []
+    for rel, code in codes.items():
+        for idx, line in enumerate(code, start=1):
+            if "COMBAT_LOG_EVENT_UNFILTERED" in line and re.search(r'RegisterEvent\s*\(\s*["\']COMBAT_LOG_EVENT_UNFILTERED', line):
+                registrations.append((rel, idx))
+    guarded_regs = {(rel, idx) for rel, idx in registrations
+                    if _site_guarded_by_restriction(codes[rel], idx, flags, False)}
+    all_regs_guarded = bool(registrations) and len(guarded_regs) == len(registrations)
+    for rel, code in codes.items():
+        for idx, line in enumerate(code, start=1):
             if "COMBAT_LOG_EVENT_UNFILTERED" not in line and "CombatLogGetCurrentEventInfo" not in line:
                 continue
             m = COMBAT_LOG_RE.search(line)
-            if m:
-                findings.append(Finding("WOW009", "error", rel, line=idx,
-                                        message=f"{m.group(0)} is not available to addons on WoW Forever; the combat log never reaches addon code.",
-                                        fix_hint="Use C_DamageMeter or the UNIT_COMBAT event instead."))
+            if not m:
+                continue
+            guarded = False
+            if flags:
+                if (rel, idx) in guarded_regs:
+                    guarded = True
+                elif "CombatLogGetCurrentEventInfo" in m.group(0):
+                    # A handler only runs if the event was registered; if every registration in the
+                    # addon is disabled by the restriction flag, or the handler itself checks it,
+                    # downgrade to a warning.
+                    guarded = all_regs_guarded or _site_guarded_by_restriction(code, idx, flags, False)
+                    if not guarded and not registrations:
+                        guarded = _site_guarded_by_restriction(code, idx, flags, False)
+            if guarded:
+                findings.append(Finding("WOW009", "warning", rel, line=idx,
+                                        message=f"{m.group(0)} is disabled here by a restriction flag that is always true, so it never runs on WoW Forever.",
+                                        fix_hint="Keep the combat log path disabled, or remove it and use C_DamageMeter or the UNIT_COMBAT event instead."))
+                continue
+            findings.append(Finding("WOW009", "error", rel, line=idx,
+                                    message=f"{m.group(0)} is not available to addons on WoW Forever; the combat log never reaches addon code.",
+                                    fix_hint="Use C_DamageMeter or the UNIT_COMBAT event instead."))
     return findings
 
 
