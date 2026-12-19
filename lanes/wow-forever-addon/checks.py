@@ -158,6 +158,9 @@ def _iter_files(root: Path):
         rel = path.relative_to(root)
         if any(part in SKIP_DIRS for part in rel.parts):
             continue
+        # Never follow symlinks: a link could point at files outside the reviewed project.
+        if path.is_symlink():
+            continue
         if path.is_file():
             yield path, rel.as_posix()
 
@@ -424,25 +427,70 @@ def find_luac() -> str | None:
     return None
 
 
-def _luac_check_file(luac: str, path: Path, rel: str) -> Finding | None:
-    """Run luac5.1 -p on one file and return its WOW003 finding, if any."""
+_LUAC_TMP_PREFIX_RE = re.compile(r".*?(?:/tmp/[^\s:]+/project/|/project/)")
+_LUAC_LOCATION_RE = re.compile(r"^(?P<name>.+?):(?P<line>\d+):\s*(?P<msg>.*)$", re.S)
+
+
+def _luac_arg(rel: str) -> str:
+    """Relative path safe to pass to luac5.1 after '--' (a leading dash is prefixed with ./)."""
+    return "./" + rel if rel.startswith("-") else rel
+
+
+def _clean_luac_error(err: str, names: list[str], rel: str) -> str:
+    """Rewrite luac5.1 output so it names the project-relative file and never a server temp path.
+
+    luac5.1 shortens long file names with a leading '...', so a plain string replace can miss
+    the temp directory. The '<name>:<line>: <message>' shape is parsed and the name is replaced
+    with the relative path outright.
+    """
+    for name in sorted((n for n in names if n), key=len, reverse=True):
+        err = err.replace(name, rel)
+    err = _LUAC_TMP_PREFIX_RE.sub("", err)
+    m = _LUAC_LOCATION_RE.match(err)
+    if m and m.group("name") != rel:
+        err = f"{rel}:{m.group('line')}: {m.group('msg')}"
+    if "/tmp/" in err or "lane-coder-review-" in err or "lane-coder-luac-" in err:
+        err = f"{rel}: Lua 5.1 syntax error (details omitted)."
+    return err
+
+
+def _luac_check_file(luac: str, path: Path, rel: str, root: Path | None = None) -> Finding | None:
+    """Run luac5.1 -p on one file and return its WOW003 finding, if any.
+
+    luac5.1 runs with the project root as its working directory on the relative path, so its
+    messages name project-relative files instead of server temp directories.
+    """
     data = _read_bytes(path)
-    target = str(path)
-    tmp = None
+    root = root if root is not None else path.parent
+    try:
+        cwd_rel = path.relative_to(root).as_posix()
+    except ValueError:
+        cwd_rel = rel
+    target = _luac_arg(cwd_rel)
+    cwd = str(root)
+    tmpdir = None
+    names = [str(path), cwd_rel, target]
     if data.startswith(b"\xef\xbb\xbf"):
         import tempfile
-        fd, tmp = tempfile.mkstemp(suffix=".lua")
-        with os.fdopen(fd, "wb") as fh:
+        # Copy the BOM-stripped bytes under the file's own base name in a private temp folder,
+        # so luac5.1 reports that base name rather than a random temp path.
+        tmpdir = tempfile.mkdtemp(prefix="lane-coder-luac-")
+        base = Path(rel).name or "file.lua"
+        with open(os.path.join(tmpdir, base), "wb") as fh:
             fh.write(data[3:])
-        target = tmp
+        cwd = tmpdir
+        target = _luac_arg(base)
+        names += [os.path.join(tmpdir, base), base, target]
     try:
-        proc = subprocess.run([luac, "-p", target], capture_output=True, timeout=30)
+        proc = subprocess.run([luac, "-p", "--", target], capture_output=True, timeout=30, cwd=cwd)
     finally:
-        if tmp:
-            os.unlink(tmp)
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
-        err = err.replace(target, rel).replace(str(path), rel).replace(luac + ": ", "")
+        if err.startswith(luac + ": "):
+            err = err[len(luac) + 2:]
+        err = _clean_luac_error(err, names, rel)
         line = None
         m = re.search(re.escape(rel) + r":(\d+):", err)
         if m:
@@ -469,13 +517,13 @@ def check_lua_syntax(root: Path) -> list[Finding]:
             why_it_matters=RULE_WHY["WOW003"],
         )]
     if len(lua_files) < 8:
-        results = [_luac_check_file(luac, path, rel) for path, rel in lua_files]
+        results = [_luac_check_file(luac, path, rel, root) for path, rel in lua_files]
     else:
         # Each luac5.1 run is a child process, so threads overlap the process startup cost.
         # pool.map keeps the original file order, so findings come out in the same order.
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
-            results = list(pool.map(lambda item: _luac_check_file(luac, item[0], item[1]), lua_files))
+            results = list(pool.map(lambda item: _luac_check_file(luac, item[0], item[1], root), lua_files))
     return [f for f in results if f is not None]
 
 
@@ -593,14 +641,18 @@ def check_luacheck(root: Path) -> list[Finding]:
             fh.write("\n".join(cfg_lines) + "\n")
         cmd = [
             luacheck,
-            *rels,
             "--no-color",
             "--formatter",
             "plain",
             "--codes",
             "--no-cache",
+            # Ignore any default or project luacheck config; only our generated config applies.
+            "--no-default-config",
             "--config",
             tmp_cfg,
+            # "--" stops luacheck from treating a file name such as "--config=..." as an option.
+            "--",
+            *rels,
         ]
         try:
             proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=30)

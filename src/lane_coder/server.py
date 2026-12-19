@@ -21,6 +21,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -28,7 +30,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,11 +49,17 @@ MAX_CLONE_SIZE = 150 * MB
 MAX_JSON_BODY = 12 * MB
 CLONE_TIMEOUT_SEC = 20
 REVIEW_LOCK_TIMEOUT_SEC = 60
+MAX_ZIP_ENTRIES = 1000
+MAX_MCP_BATCH = 5
+MAX_TRACKED_CLIENTS = 5000
+MAX_CONCURRENT_CONNECTIONS = 32
+READ_DEADLINE_SEC = 30.0
+CLONE_BLOB_LIMIT = "15m"
 
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 DRIVE_RE = re.compile(r"^[A-Za-z]:")
-LANE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+LANE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 MCP_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 MCP_DEFAULT_PROTOCOL = "2025-03-26"
@@ -148,7 +156,10 @@ def extract_zip(data: bytes, dest: Path) -> None:
     except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError):
         raise ReviewError(400, "That file is not a valid zip archive.") from None
     with zf:
+        if len(zf.infolist()) > MAX_ZIP_ENTRIES:
+            raise ReviewError(413, f"The zip file has more than {MAX_ZIP_ENTRIES} entries.")
         members: list[tuple[zipfile.ZipInfo, str]] = []
+        seen: set[str] = set()
         total = 0
         for info in zf.infolist():
             name = info.filename
@@ -162,6 +173,9 @@ def extract_zip(data: bytes, dest: Path) -> None:
             rel = safe_relative_path(name)
             if info.flag_bits & 0x1:
                 raise ReviewError(400, "Password-protected zip files are not supported.")
+            if rel in seen:
+                raise ReviewError(400, f"Duplicate path in zip file: {rel}")
+            seen.add(rel)
             total += info.file_size
             members.append((info, rel))
         if not members:
@@ -189,7 +203,7 @@ def extract_zip(data: bytes, dest: Path) -> None:
             except ReviewError:
                 raise
             except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, OSError) as exc:
-                raise ReviewError(400, f"Could not read the zip file: {exc}") from None
+                raise ReviewError(400, f"Could not read a file inside the zip archive ({rel}).") from None
 
 
 def write_inline_files(files: Any, dest: Path) -> None:
@@ -237,9 +251,45 @@ def validate_branch(branch: Any) -> str | None:
     return branch
 
 
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    """Kill a child and every descendant it started (git helpers, linters, luac workers)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def run_killable(cmd: list[str], *, timeout: float, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    """Run a command in its own session; on timeout kill the whole process group, not just the parent."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            env=env, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=5)
+        except (subprocess.TimeoutExpired, ValueError, OSError):
+            pass
+        raise
+    except BaseException:
+        _kill_process_group(proc)
+        raise
+    return proc.returncode, out or "", err or ""
+
+
 def clone_github(url: str, branch: str | None, dest: Path) -> None:
+    # --filter skips blobs larger than the limit, so one huge file cannot fill the disk.
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=never", "clone",
-           "--depth", "1", "--no-recurse-submodules", "--single-branch", "--quiet"]
+           "--depth", "1", "--no-recurse-submodules", "--single-branch", "--quiet",
+           f"--filter=blob:limit={CLONE_BLOB_LIMIT}"]
     if branch:
         cmd += ["--branch", branch]
     cmd += ["--", url, str(dest)]
@@ -253,13 +303,12 @@ def clone_github(url: str, branch: str | None, dest: Path) -> None:
         "LC_ALL": "C",
     }
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=CLONE_TIMEOUT_SEC, env=env,
-                              stdin=subprocess.DEVNULL)
+        returncode, _out, _err = run_killable(cmd, timeout=CLONE_TIMEOUT_SEC, env=env)
     except subprocess.TimeoutExpired:
         raise ReviewError(504, "Cloning the GitHub repository took too long (20 second limit).") from None
     except FileNotFoundError:
         raise ReviewError(500, "git is not installed on this server.") from None
-    if proc.returncode != 0:
+    if returncode != 0:
         raise ReviewError(400, "Could not clone that repository. Check that it is public and the branch exists.")
     _remove_symlinks(dest)
     shutil.rmtree(dest / ".git", ignore_errors=True)
@@ -271,27 +320,37 @@ def clone_github(url: str, branch: str | None, dest: Path) -> None:
 class RateLimiter:
     """Thread-safe per-client sliding window limiter."""
 
-    def __init__(self, limit: int = 20, window_sec: float = 60.0) -> None:
+    def __init__(self, limit: int = 20, window_sec: float = 60.0, max_keys: int = MAX_TRACKED_CLIENTS) -> None:
         self.limit = limit
         self.window_sec = window_sec
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self.max_keys = max(1, max_keys)
+        # Ordered by last use, so the oldest client can be evicted when the hard cap is reached.
+        self._hits: OrderedDict[str, deque[float]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def allow(self, key: str) -> bool:
+    def allow(self, key: str, cost: int = 1) -> bool:
         if self.limit <= 0:
             return True
+        cost = max(1, int(cost))
         now = time.monotonic()
         with self._lock:
-            hits = self._hits[key]
+            hits = self._hits.get(key)
+            if hits is None:
+                hits = deque()
+                self._hits[key] = hits
+            self._hits.move_to_end(key)
             while hits and now - hits[0] > self.window_sec:
                 hits.popleft()
-            if len(hits) >= self.limit:
-                return False
-            hits.append(now)
-            if len(self._hits) > 10000:
-                for k in [k for k, v in self._hits.items() if not v or now - v[-1] > self.window_sec]:
-                    self._hits.pop(k, None)
-            return True
+            allowed = len(hits) + cost <= self.limit
+            if allowed:
+                hits.extend([now] * cost)
+            while len(self._hits) > self.max_keys:
+                self._hits.popitem(last=False)
+            return allowed
+
+    def tracked_clients(self) -> int:
+        with self._lock:
+            return len(self._hits)
 
 
 # --------------------------------------------------------------------------- review
@@ -461,17 +520,23 @@ def run_review_subprocess(lanes_dir: Path, lane_name: str | list[str], root: Pat
     src_dir = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     try:
-        proc = subprocess.run(
+        returncode, stdout, stderr = run_killable(
             [sys.executable, "-c", REVIEW_WORKER, str(lanes_dir), json.dumps(lane_names), str(root)],
-            capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
+            timeout=timeout, env=env,
         )
     except subprocess.TimeoutExpired:
         raise ReviewError(504, f"The check took longer than {int(timeout)} seconds and was stopped. "
                                "Try a smaller project, for example just one folder.") from None
-    if proc.returncode != 0:
-        tail = (proc.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
-        raise ReviewError(500, f"The checker failed: {tail[0][:200]}")
-    return json.loads(proc.stdout)
+    if returncode != 0:
+        # Keep diagnostics server-side only; callers never see stderr or temp paths.
+        sys.stderr.write(f"lane-coder review worker exited with code {returncode}:\n{stderr}\n")
+        sys.stderr.flush()
+        raise ReviewError(500, "The checker could not complete this review.")
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        sys.stderr.write("lane-coder review worker returned invalid JSON\n")
+        raise ReviewError(500, "The checker could not complete this review.") from None
 
 
 # --------------------------------------------------------------------------- MCP
@@ -1030,11 +1095,36 @@ class ReviewHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], service: ReviewService, limiter: RateLimiter,
-                 trust_proxy: bool = False) -> None:
+                 trust_proxy: bool = False, max_connections: int = MAX_CONCURRENT_CONNECTIONS) -> None:
         self.service = service
         self.limiter = limiter
         self.trust_proxy = trust_proxy
+        self._slots = threading.BoundedSemaphore(max(1, max_connections))
         super().__init__(address, ReviewHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # Bound concurrent connections so a flood of slow clients cannot spawn unlimited threads.
+        if not self._slots.acquire(blocking=False):
+            try:
+                body = b'{"error": "The checker is busy. Please try again in a moment."}'
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+                                b"Content-Length: " + str(len(body)).encode() + b"\r\nRetry-After: 5\r\n"
+                                b"Connection: close\r\n\r\n" + body)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class ReviewHandler(BaseHTTPRequestHandler):
@@ -1042,6 +1132,43 @@ class ReviewHandler(BaseHTTPRequestHandler):
     server_version = "lane-coder/" + __version__
     sys_version = ""
     timeout = 30
+
+    def setup(self) -> None:
+        super().setup()
+        # Total wall-clock budget for reading one request (headers plus body), so a slowloris
+        # client that trickles bytes cannot hold a thread open indefinitely.
+        self._read_deadline = time.monotonic() + READ_DEADLINE_SEC
+        self._deadline_timer = threading.Timer(READ_DEADLINE_SEC, self._expire_read)
+        self._deadline_timer.daemon = True
+        self._deadline_timer.start()
+
+    def _expire_read(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def _cancel_read_deadline(self) -> None:
+        timer = getattr(self, "_deadline_timer", None)
+        if timer is not None:
+            timer.cancel()
+
+    def finish(self) -> None:
+        self._cancel_read_deadline()
+        try:
+            super().finish()
+        except OSError:
+            pass
+
+    def _remaining_read_time(self) -> float:
+        return self._read_deadline - time.monotonic()
+
+    def handle_one_request(self) -> None:
+        self._read_deadline = time.monotonic() + READ_DEADLINE_SEC
+        try:
+            super().handle_one_request()
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
 
     def log_message(self, fmt: str, *args: Any) -> None:
         if os.environ.get("LANE_CODER_QUIET"):
@@ -1054,6 +1181,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         for k, v in CORS_HEADERS.items():
             self.send_header(k, v)
         for k, v in (extra or {}).items():
@@ -1069,7 +1198,11 @@ class ReviewHandler(BaseHTTPRequestHandler):
         if self.server.trust_proxy:
             fwd = self.headers.get("X-Forwarded-For", "")
             if fwd:
-                return fwd.split(",")[0].strip()
+                # The rightmost entry is the one appended by our trusted proxy. Anything to the
+                # left can be supplied by the client and spoofed.
+                hops = [h.strip() for h in fwd.split(",") if h.strip()]
+                if hops:
+                    return hops[-1][:100]
         return self.client_address[0]
 
     def _read_body(self, limit: int) -> bytes:
@@ -1084,22 +1217,42 @@ class ReviewHandler(BaseHTTPRequestHandler):
             raise ReviewError(400, "Invalid Content-Length header.")
         if n > limit:
             raise ReviewError(413, "The upload is too large.")
-        return self.rfile.read(n) if n else b""
+        chunks: list[bytes] = []
+        remaining = n
+        while remaining > 0:
+            left = self._remaining_read_time()
+            if left <= 0:
+                self.close_connection = True
+                raise ReviewError(408, "The request took too long to send.")
+            try:
+                self.connection.settimeout(min(float(self.timeout or 30), left))
+                chunk = self.rfile.read1(min(64 * 1024, remaining))
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                raise ReviewError(408, "The request took too long to send.") from None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        self._cancel_read_deadline()
+        return b"".join(chunks)
 
-    def _rate_limited(self) -> bool:
-        if self.server.limiter.allow(self._client_key()):
+    def _rate_limited(self, cost: int = 1) -> bool:
+        if self.server.limiter.allow(self._client_key(), cost=cost):
             return False
         self._json(429, {"error": "Too many checks from your connection. Please wait a minute and try again."},
                    {"Retry-After": str(int(self.server.limiter.window_sec))})
         return True
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        self._cancel_read_deadline()
         self._send(204, b"", "text/plain")
 
     def do_HEAD(self) -> None:  # noqa: N802
         self.do_GET()
 
     def do_GET(self) -> None:  # noqa: N802
+        self._cancel_read_deadline()
         parts = urlsplit(self.path)
         path = parts.path.rstrip("/") or "/"
         query = parse_qs(parts.query)
@@ -1108,7 +1261,8 @@ class ReviewHandler(BaseHTTPRequestHandler):
             page = render_index(service, (query.get("lane") or [None])[0])
             self._send(200, page.encode("utf-8"), "text/html; charset=utf-8",
                        {"Content-Security-Policy": "default-src 'self'; style-src 'unsafe-inline'; "
-                                                   "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"})
+                                                   "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+                                                   "frame-ancestors 'none'"})
         elif path == "/healthz":
             self._json(200, {"ok": True, "lanes": [l.name for l in service.loader.list_lanes()],
                              "default_lane": service.default_lane})
@@ -1131,8 +1285,6 @@ class ReviewHandler(BaseHTTPRequestHandler):
                     return
                 self._handle_review(query)
             elif path == "/mcp":
-                if self._rate_limited():
-                    return
                 self._handle_mcp()
             else:
                 self._json(404, {"error": "Not found."})
@@ -1183,14 +1335,22 @@ class ReviewHandler(BaseHTTPRequestHandler):
             self._json(400, _rpc_error(None, -32700, "Parse error"))
             return
         if isinstance(request, list):
-            if not request:
-                self._json(400, _rpc_error(None, -32600, "Invalid request"))
+            if not request or len(request) > MAX_MCP_BATCH:
+                if self._rate_limited():
+                    return
+                self._json(400, _rpc_error(None, -32600,
+                                           f"Invalid request: a batch must contain 1 to {MAX_MCP_BATCH} requests"))
+                return
+            # Every item in a batch counts against the per-client rate limit.
+            if self._rate_limited(cost=len(request)):
                 return
             responses = [r for r in (handle_mcp(self.server.service, item) for item in request) if r is not None]
             if not responses:
                 self._send(202, b"", "application/json")
                 return
             self._json(200, responses)
+            return
+        if self._rate_limited():
             return
         response = handle_mcp(self.server.service, request)
         if response is None:

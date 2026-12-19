@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +14,22 @@ from lane_coder.lanes.models import Finding, LaneSpec, ReviewReport, merge_repor
 __all__ = [
     "Finding",
     "LaneLoader",
+    "LANE_NAME_RE",
     "LaneSpec",
     "ReviewReport",
     "default_lanes_dir",
+    "is_valid_lane_name",
     "merge_reports",
     "parse_lane_names",
 ]
+
+
+# Strict lane names: letters, digits, dash, underscore. Rejects '.', '..', slashes, and absolute paths.
+LANE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def is_valid_lane_name(name: object) -> bool:
+    return isinstance(name, str) and LANE_NAME_RE.fullmatch(name) is not None
 
 
 def default_lanes_dir() -> Path:
@@ -47,8 +58,10 @@ class LaneLoader:
         return specs
 
     def get(self, name: str) -> LaneSpec:
+        if not is_valid_lane_name(name):
+            raise KeyError(f"Unknown lane '{name}'. Lane names may only contain letters, digits, '-' and '_'.")
         lane_dir = self.lanes_dir / name
-        if not (lane_dir / "lane.yaml").is_file():
+        if lane_dir.is_symlink() or not (lane_dir / "lane.yaml").is_file():
             available = [item.name for item in self.list_lanes()]
             raise KeyError(f"Unknown lane '{name}'. Available lanes: {', '.join(available) or 'none'}")
         return self._load_dir(lane_dir)

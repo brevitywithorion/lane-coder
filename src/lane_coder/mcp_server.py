@@ -182,7 +182,10 @@ class MCPServer:
         except MCPError as exc:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": exc.code, "message": exc.message}}
         except Exception as exc:  # noqa: BLE001
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {exc}"}}
+            # Log details locally, but never echo exception text (which can contain local paths) to the client.
+            print(f"lane-coder MCP internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return {"jsonrpc": "2.0", "id": req_id,
+                    "error": {"code": -32603, "message": f"Internal error ({type(exc).__name__})."}}
 
     def serve(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
         stdin = stdin or sys.stdin

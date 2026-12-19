@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -24,6 +25,14 @@ BLOCKED_SHELL_PATTERNS = [
     r"\bmkfs\b",
     r"\bdd\s+if=",
 ]
+
+
+# Only harmless process settings are passed to shell commands, never API keys or other secrets.
+SHELL_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR")
+
+
+def minimal_shell_env() -> dict[str, str]:
+    return {key: os.environ[key] for key in SHELL_ENV_ALLOWLIST if key in os.environ}
 
 
 @dataclass
@@ -136,7 +145,11 @@ class ToolRegistry:
         self.register(
             ToolSpec(
                 name="run_shell",
-                description="Run a safe, workspace-jailed shell command (for tests, linters, compilers).",
+                description=(
+                    "Run a shell command with the workspace root as its working directory "
+                    "(for tests, linters, compilers). The command is not OS-sandboxed: it runs with the "
+                    "current user's permissions, with a small blocklist and a minimal environment."
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
@@ -240,6 +253,7 @@ class ToolRegistry:
             capture_output=True,
             text=True,
             timeout=self.shell_timeout_sec,
+            env=minimal_shell_env(),
         )
         out = (proc.stdout or "").strip()
         err = (proc.stderr or "").strip()

@@ -252,7 +252,7 @@ docker run --rm -p 8080:8080 lane-coder
 # open http://localhost:8080
 ```
 
-The image uses `python:3.13-slim`, installs `lua5.1` and `git`, runs as the non-root `appuser`, defaults to the `wow-forever-addon` lane, and has a health check on `/healthz`.
+The image uses `python:3.13-slim`, installs `lua5.1` and `git`, runs as the non-root `appuser`, defaults to the `general-python` lane, and has a health check on `/healthz`.
 
 ### Railway or Fly.io
 

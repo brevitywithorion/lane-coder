@@ -41,6 +41,9 @@ def _iter_files(root: Path):
         rel = path.relative_to(root)
         if any(part in SKIP_DIRS or part.endswith(".egg-info") for part in rel.parts):
             continue
+        # Never follow symlinks: a link could point at files outside the reviewed project.
+        if path.is_symlink():
+            continue
         if path.is_file():
             yield path, rel.as_posix()
 
@@ -62,6 +65,18 @@ def check_syntax(root: Path) -> list[Finding]:
                     line=exc.lineno,
                     message=f"Python syntax error: {exc.msg}",
                     fix_hint="Fix the syntax error (missing colon, bracket, or indentation) and re-run the review.",
+                    why_it_matters=RULE_WHY["PY001"],
+                )
+            )
+        except (RecursionError, MemoryError):
+            # Deeply nested or huge expressions can exhaust the parser instead of raising SyntaxError.
+            findings.append(
+                Finding(
+                    rule_id="PY001",
+                    severity="error",
+                    file=rel,
+                    message="Python syntax error: the file is nested too deeply to parse.",
+                    fix_hint="Simplify deeply nested expressions, brackets, or parentheses in this file.",
                     why_it_matters=RULE_WHY["PY001"],
                 )
             )
@@ -115,17 +130,28 @@ def _has_tests(root: Path) -> bool:
     return False
 
 
+def project_tests_enabled() -> bool:
+    """Project test suites are untrusted code, so they only run when explicitly opted in.
+
+    LANE_CODER_RUN_PROJECT_TESTS=1 opts in. LANE_CODER_SKIP_PROJECT_TESTS=1 always wins and keeps
+    tests disabled, for backwards compatibility.
+    """
+    if os.environ.get("LANE_CODER_SKIP_PROJECT_TESTS") == "1":
+        return False
+    return os.environ.get("LANE_CODER_RUN_PROJECT_TESTS") == "1"
+
+
 def check_pytest(root: Path) -> list[Finding]:
     if not _has_tests(root):
         return []
-    if os.environ.get("LANE_CODER_SKIP_PROJECT_TESTS") == "1":
+    if not project_tests_enabled():
         return [
             Finding(
                 rule_id="PY003",
                 severity="warning",
                 file=".",
-                message="Project tests were not run because test execution is disabled on this server.",
-                fix_hint="Run pytest locally to verify your test suite.",
+                message="Project tests were not run because running project test code is disabled by default.",
+                fix_hint="Run pytest locally to verify your test suite, or set LANE_CODER_RUN_PROJECT_TESTS=1 to let the checker run it.",
                 why_it_matters=RULE_WHY["PY003"],
             )
         ]
@@ -210,6 +236,8 @@ def _check_with_ruff(ruff: str, root: Path, py_files: list[str]) -> list[Finding
         "E9,F",
         "--no-cache",
         "--isolated",
+        # "--" stops ruff from treating a file name such as "--output-file=..." as an option.
+        "--",
         *py_files,
     ]
     try:
@@ -289,7 +317,7 @@ def _check_with_ruff(ruff: str, root: Path, py_files: list[str]) -> list[Finding
 
 def _check_with_pyflakes(pyflakes: str, root: Path, py_files: list[str]) -> list[Finding]:
     try:
-        proc = subprocess.run([pyflakes, *py_files], cwd=str(root), capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([pyflakes, "--", *py_files], cwd=str(root), capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
         return []
     findings: list[Finding] = []

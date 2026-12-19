@@ -16,13 +16,16 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY lanes ./lanes
 
-RUN pip install --no-cache-dir . ruff \
+# ruff is pinned so image rebuilds stay reproducible. /app stays owned by root and is only
+# readable (not writable) by appuser, so a checker subprocess cannot overwrite application code.
+RUN pip install --no-cache-dir . "ruff==0.17.8" \
     && useradd --create-home --shell /usr/sbin/nologin appuser \
-    && chown -R appuser:appuser /app
+    && chown -R root:root /app \
+    && chmod -R a+rX /app
 
 USER appuser
 
-ENV LANE_CODER_DEFAULT_LANE=wow-forever-addon \
+ENV LANE_CODER_DEFAULT_LANE=general-python \
     PORT=8080
 
 EXPOSE 8080

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lane_coder.lanes import LaneLoader
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,7 +43,10 @@ def test_general_python_secret_scan(tmp_path: Path):
     assert "PY002" in rules(report)
 
 
-def test_general_python_failing_tests(tmp_path: Path):
+def test_general_python_failing_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Project tests only run when explicitly opted in.
+    monkeypatch.setenv("LANE_CODER_RUN_PROJECT_TESTS", "1")
+    monkeypatch.delenv("LANE_CODER_SKIP_PROJECT_TESTS", raising=False)
     (tmp_path / "test_fail.py").write_text("def test_bad():\n    assert False\n", encoding="utf-8")
     report = LOADER.get("general-python").review_fn(tmp_path)
     assert "PY003" in rules(report)
