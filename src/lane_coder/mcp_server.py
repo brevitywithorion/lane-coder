@@ -9,7 +9,7 @@ from typing import Any, TextIO
 
 from lane_coder import __version__
 from lane_coder.agent import CodingAgent
-from lane_coder.lanes import LaneLoader
+from lane_coder.lanes import LaneLoader, merge_reports, parse_lane_names
 from lane_coder.providers import create_provider
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -32,14 +32,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "review_project",
-        "description": "Run a lane's structural and pipeline reviewer on a workspace path.",
+        "description": "Run one or more lanes' structural and pipeline reviewers on a workspace path.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "lane": {"type": "string", "description": "Lane name."},
+                "lane": {"type": "string", "description": "Lane name, or comma-separated lane names."},
+                "lanes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of lane names to run together and merge.",
+                },
                 "workspace": {"type": "string", "description": "Path to the project folder to review."},
             },
-            "required": ["lane", "workspace"],
+            "required": ["workspace"],
         },
     },
     {
@@ -103,11 +108,20 @@ class MCPServer:
             info.update({"system_prompt": lane.system_prompt, "rules": lane.rules_markdown})
             return info
         if name == "review_project":
-            lane = self._lane(args.get("lane"))
+            raw_lanes = args.get("lanes") if args.get("lanes") is not None else args.get("lane")
+            try:
+                names = parse_lane_names(raw_lanes)
+            except ValueError as exc:
+                raise MCPError(-32602, str(exc)) from exc
+            if not names:
+                raise MCPError(-32602, "Missing required argument: lane (or lanes)")
+            lanes = [self._lane(n) for n in names]
+            for lane in lanes:
+                if lane.review_fn is None:
+                    raise MCPError(-32602, f"Lane '{lane.name}' has no reviewer.")
             workspace = self._workspace(args.get("workspace"))
-            if lane.review_fn is None:
-                raise MCPError(-32602, f"Lane '{lane.name}' has no reviewer.")
-            return lane.review_fn(workspace).to_dict()
+            reports = [lane.review_fn(workspace) for lane in lanes]
+            return merge_reports(reports).to_dict()
         if name == "run_task":
             lane = self._lane(args.get("lane"))
             workspace = self._workspace(args.get("workspace"))

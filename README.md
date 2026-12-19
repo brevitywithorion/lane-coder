@@ -175,7 +175,7 @@ Loose / advisory policy (warnings, never fail a review), inspired by [EllesmereU
 | WOWP008 | UTF-8 without BOM; non-UTF-8 bytes are reported. |
 | WOWP009 | Prefer an addon-owned confirm dialog over `StaticPopup_Show`. |
 
-The Lua 5.1 check looks for `luac5.1` via `$LUAC51`, `/home/box/.local/bin/luac5.1`, `PATH`, and `/workspace/addon-fix/luac51`. If none is found it reports a clear warning instead of failing silently.
+The Lua 5.1 check looks for `luac5.1` via `$LUAC51` and `PATH` (`luac5.1`, `luac51`, or a Lua 5.1 `luac`). If `luac5.1` is missing when `.lua` files are present, the review fails with a `WOW003` error so broken addons cannot receive a false `PASS` (set `LANE_CODER_ALLOW_MISSING_TOOLS=1` locally only if you explicitly want to downgrade missing tools to a warning). Static linting uses `luacheck` (Lua 5.1 with curated WoW Forever globals) and `ruff` (Python undefined-name `F821` and Pyflakes checks). Multi-lane reviews are supported in the CLI (`--lane a --lane b` or `--lane a,b`), HTTP API (`?lane=a,b` or JSON `"lanes": ["a", "b"]`), MCP tools (`lanes`), and the web dropdown (`All checkers (combined)`). Copied Markdown reports include a prompt-ready instruction header when issues are found, plus a plain-English `Why this matters` line for every rule.
 
 ## How to add a new lane in 10 minutes
 

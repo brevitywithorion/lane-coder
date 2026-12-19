@@ -23,8 +23,34 @@ FLAVOR_SUFFIXES = ("_Camelot", "_Forever", "_Mainline", "_Vanilla", "_Classic", 
                    "_Cata", "_Mists", "_Standard")
 FOREVER_FLAVORS = {"base", "Camelot", "Forever"}
 
-HARD_RULES = [f"WOW{i:03d}" for i in range(1, 12)]
-ADVISORY_RULES = [f"WOWP{i:03d}" for i in range(1, 10) if i != 7]
+HARD_RULES = [f"WOW{i:03d}" for i in range(1, 13)]
+ADVISORY_RULES = [f"WOWP{i:03d}" for i in range(1, 11) if i != 7]
+MAX_LUACHECK_FILES = 200
+MAX_LUACHECK_WARNINGS = 40
+
+RULE_WHY: dict[str, str] = {
+    "WOW001": "If a .toc manifest lists missing files or disagrees between flavors, the game will skip files or fail to load the addon.",
+    "WOW002": "WoW Forever ignores or marks addons out of date unless the .toc Interface version includes 16001 (or 16002).",
+    "WOW003": "WoW runs Lua 5.1; any syntax error stops the entire file from loading in game.",
+    "WOW004": "Calling protected Blizzard actions or clicking Blizzard buttons from addon code gets blocked and triggers taint errors.",
+    "WOW005": "If SavedVariables are not initialized safely after ADDON_LOADED, settings reset or crash on first login.",
+    "WOW006": "Companion scripts with mismatched paths, missing schemas, or broken output silently break the sync pipeline.",
+    "WOW007": "WoW Forever secret values cannot be compared or used in math directly; doing so throws an immediate Lua error in combat.",
+    "WOW008": "Using removed legacy globals causes nil-call crashes in WoW Forever where those functions were moved to C_ namespaces.",
+    "WOW009": "Combat log event payloads in WoW Forever must be read with CombatLogGetCurrentEventInfo() or the data will be empty.",
+    "WOW010": "Checking for Mainline or wrong Classic project IDs makes Forever-only code paths never run or load the wrong branch.",
+    "WOW011": "Player names can include or omit realm suffixes; assuming one format causes missing lookups and broken grouping.",
+    "WOW012": "A fatal Lua static-analysis error means the code has an invalid construct that will fail at load or runtime.",
+    "WOWP001": "Non-UTF-8 files or stray BOM bytes can display garbled text or confuse older Lua loaders.",
+    "WOWP002": "Large unguarded work in hot update loops can cause frame-rate stutters during gameplay.",
+    "WOWP003": "Leaking variables into the global namespace can clash with Blizzard UI or other addons.",
+    "WOWP004": "Registering an event that does not exist in this client version raises a Lua error unless guarded.",
+    "WOWP005": "Classic tooltip hooks are deprecated in newer clients; TooltipDataProcessor is the reliable replacement.",
+    "WOWP006": "Lua 5.1 hard-caps each function or file chunk at 200 local variables; exceeding it fails to compile.",
+    "WOWP008": "Hardcoded paths or debug leftovers can break for other players or spam chat.",
+    "WOWP009": "Sharing Blizzard's StaticPopup pool can taint default dialogs or collide with other addons.",
+    "WOWP010": "Undefined globals, typos, or unused variables often point to silent bugs where a function or variable was misspelled.",
+}
 
 PROTECTED_CALLS = [
     "C_AuctionHouse.PlaceBid",
@@ -364,12 +390,32 @@ def check_interface(root: Path) -> list[Finding]:
 
 # ---------------------------------------------------------------- Lua syntax and encoding
 
+def _allow_missing_tools() -> bool:
+    return os.environ.get("LANE_CODER_ALLOW_MISSING_TOOLS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_lua51_binary(path: str) -> bool:
+    try:
+        proc = subprocess.run([path, "-v"], capture_output=True, text=True, timeout=5)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        return "Lua 5.1" in out
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def find_luac() -> str | None:
-    candidates = [os.environ.get("LUAC51"), "/home/box/.local/bin/luac5.1", shutil.which("luac5.1"),
-                  shutil.which("luac51"), "/workspace/addon-fix/luac51"]
-    for cand in candidates:
+    env_val = os.environ.get("LUAC51")
+    if env_val:
+        resolved = env_val if (Path(env_val).is_file() and os.access(env_val, os.X_OK)) else shutil.which(env_val)
+        if resolved:
+            return resolved
+    for name in ("luac5.1", "luac51"):
+        cand = shutil.which(name)
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             return cand
+    generic = shutil.which("luac")
+    if generic and Path(generic).is_file() and os.access(generic, os.X_OK) and _is_lua51_binary(generic):
+        return generic
     return None
 
 
@@ -397,16 +443,26 @@ def _luac_check_file(luac: str, path: Path, rel: str) -> Finding | None:
         if m:
             line = int(m.group(1))
         return Finding("WOW003", "error", rel, f"Lua 5.1 syntax error: {err}", line=line,
-                       fix_hint="Fix the Lua syntax so luac5.1 -p compiles the file.")
+                       fix_hint="Fix the Lua syntax so luac5.1 -p compiles the file.",
+                       why_it_matters=RULE_WHY["WOW003"])
     return None
 
 
 def check_lua_syntax(root: Path) -> list[Finding]:
-    luac = find_luac()
     lua_files = [(p, rel) for p, rel in _iter_files(root) if p.suffix.lower() == ".lua"]
+    if not lua_files:
+        return []
+    luac = find_luac()
     if luac is None:
-        return [Finding("WOW003", "warning", ".",
-                        "luac5.1 not found (checked $LUAC51, /home/box/.local/bin/luac5.1, PATH, /workspace/addon-fix/luac51); Lua syntax was not checked.")]
+        severity = "warning" if _allow_missing_tools() else "error"
+        return [Finding(
+            "WOW003",
+            severity,
+            ".",
+            "luac5.1 not found (checked $LUAC51 and PATH); Lua 5.1 syntax could not be verified.",
+            fix_hint="Install lua5.1 (for example 'apt-get install lua5.1' or 'brew install lua@5.1') or set the LUAC51 environment variable. Set LANE_CODER_ALLOW_MISSING_TOOLS=1 only if you explicitly want to downgrade missing tools to a warning locally.",
+            why_it_matters=RULE_WHY["WOW003"],
+        )]
     if len(lua_files) < 8:
         results = [_luac_check_file(luac, path, rel) for path, rel in lua_files]
     else:
@@ -416,6 +472,212 @@ def check_lua_syntax(root: Path) -> list[Finding]:
         with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
             results = list(pool.map(lambda item: _luac_check_file(luac, item[0], item[1]), lua_files))
     return [f for f in results if f is not None]
+
+
+WOW_READ_GLOBALS: tuple[str, ...] = (
+    # Core C_ namespaces
+    "C_AddOns", "C_AuctionHouse", "C_Calendar", "C_ChatInfo", "C_Container",
+    "C_CurrencyInfo", "C_CVar", "C_DateAndTime", "C_EquipmentSet", "C_EventUtils",
+    "C_FriendList", "C_GossipInfo", "C_GuildInfo", "C_Item", "C_Map", "C_MountJournal",
+    "C_PartyInfo", "C_PetJournal", "C_PvP", "C_QuestLog", "C_Reputation", "C_Sound",
+    "C_Spell", "C_Texture", "C_Timer", "C_TooltipInfo", "C_TradeSkillUI",
+    "C_UnitAuras", "C_VoiceChat",
+    # Core UI and frames
+    "CreateFrame", "UIParent", "WorldFrame", "GameTooltip", "ItemRefTooltip",
+    "DEFAULT_CHAT_FRAME", "ChatFrame1", "ChatTypeInfo", "SlashCmdList",
+    "hash_SlashCmdList", "StaticPopupDialogs", "StaticPopup_Show", "StaticPopup_Hide",
+    "UISpecialFrames", "BackdropTemplateMixin", "Settings", "MenuUtil", "EventRegistry",
+    "TooltipDataProcessor", "InterfaceOptionsFrame_OpenToCategory", "UIDropDownMenu_Initialize",
+    "UIDropDownMenu_AddButton", "UIDropDownMenu_CreateInfo", "UIDropDownMenu_SetSelectedValue",
+    "UIDropDownMenu_SetWidth", "ToggleDropDownMenu", "EasyMenu",
+    "GameFontNormal", "GameFontNormalSmall", "GameFontNormalLarge",
+    "GameFontHighlight", "GameFontHighlightSmall", "GameFontDisable",
+    # Utilities and mixins
+    "hooksecurefunc", "securecall", "issecurevariable", "forceinsecure",
+    "wipe", "twipe", "tinsert", "tremove", "tContains", "tInvert", "CopyTable",
+    "strsplit", "strtrim", "strjoin", "strconcat", "format", "strmatch", "strfind",
+    "strgsub", "strsub", "strlen", "strlower", "strupper",
+    "Mixin", "CreateFromMixins", "Enum", "LibStub", "ColorMixin", "CreateColor",
+    "Vector2D", "CreateVector2D", "ItemLocation", "PlayerLocation",
+    "BreakUpLargeNumbers", "SecondsToTime", "AbbreviateNumbers", "Ambiguate",
+    "debugstack", "geterrorhandler", "seterrorhandler", "getglobal", "setglobal",
+    "ReloadUI", "PlaySound", "PlaySoundFile", "SOUNDKIT", "RunScript", "bit",
+    "ceil", "floor", "abs", "min", "max", "mod", "random", "sqrt", "sin", "cos",
+    "tan", "deg", "rad", "exp", "log", "log10", "frexp", "ldexp", "fmod", "atan",
+    "atan2", "asin", "acos", "time", "date",
+    # Time, combat, and state
+    "GetTime", "GetTickTime", "GetServerTime", "InCombatLockdown", "IsInInstance",
+    "IsInRaid", "IsInGroup", "IsShiftKeyDown", "IsControlKeyDown", "IsAltKeyDown",
+    "CombatLogGetCurrentEventInfo", "GetPlayerInfoByGUID",
+    # Units, groups, and realm
+    "UnitName", "UnitFullName", "UnitExists", "UnitGUID", "UnitClass", "UnitRace",
+    "UnitLevel", "UnitHealth", "UnitHealthMax", "UnitPower", "UnitPowerMax",
+    "UnitPowerType", "UnitIsDead", "UnitIsDeadOrGhost", "UnitIsGhost",
+    "UnitIsConnected", "UnitIsPlayer", "UnitIsFriend", "UnitIsEnemy", "UnitIsUnit",
+    "UnitAffectingCombat", "UnitCastingInfo", "UnitChannelInfo", "UnitAura",
+    "UnitBuff", "UnitDebuff", "UnitReaction", "UnitClassification",
+    "UnitGroupRolesAssigned", "UnitInParty", "UnitInRaid", "GetNumGroupMembers",
+    "GetNumSubgroupMembers", "GetRealmName", "GetNormalizedRealmName", "GetBuildInfo",
+    "GetLocale",
+    # Addons, items, spells, bags, CVars, chat
+    "GetAddOnMetadata", "GetAddOnInfo", "GetNumAddOns", "IsAddOnLoaded", "LoadAddOn",
+    "GetItemInfo", "GetItemInfoInstant", "GetItemCount", "GetItemIcon",
+    "GetItemQualityColor", "GetSpellInfo", "GetSpellTexture", "GetSpellCooldown",
+    "GetSpellLink", "GetInventoryItemLink", "GetInventoryItemID",
+    "GetInventorySlotInfo", "GetContainerNumSlots", "GetContainerItemLink",
+    "GetContainerItemInfo", "GetMoney", "GetCoinTextureString", "GetCVar",
+    "GetCVarBool", "SetCVar", "SendChatMessage", "SendAddonMessage",
+    "RegisterAddonMessagePrefix",
+    # Colors and constants
+    "RAID_CLASS_COLORS", "CUSTOM_CLASS_COLORS", "ITEM_QUALITY_COLORS",
+    "NORMAL_FONT_COLOR", "HIGHLIGHT_FONT_COLOR", "RED_FONT_COLOR",
+    "GREEN_FONT_COLOR", "GRAY_FONT_COLOR", "FONT_COLOR_CODE_CLOSE",
+    "WOW_PROJECT_ID", "WOW_PROJECT_MAINLINE", "WOW_PROJECT_CLASSIC",
+    "WOW_PROJECT_BURNING_CRUSADE_CLASSIC", "WOW_PROJECT_WRATH_CLASSIC",
+    "WOW_PROJECT_CATACLYSM_CLASSIC", "LE_EXPANSION_LEVEL_CURRENT",
+    "MAX_RAID_MEMBERS", "MAX_PARTY_MEMBERS", "NUM_BAG_SLOTS",
+    "INVSLOT_HEAD", "INVSLOT_NECK", "INVSLOT_SHOULDER", "INVSLOT_CHEST",
+    "INVSLOT_WAIST", "INVSLOT_LEGS", "INVSLOT_FEET", "INVSLOT_WRIST",
+    "INVSLOT_HAND", "INVSLOT_FINGER1", "INVSLOT_FINGER2", "INVSLOT_TRINKET1",
+    "INVSLOT_TRINKET2", "INVSLOT_BACK", "INVSLOT_MAINHAND", "INVSLOT_OFFHAND",
+    "INVSLOT_RANGED",
+)
+
+_GLOBAL_DEF_RE = re.compile(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\()")
+_LUACHECK_LINE_RE = re.compile(r"^(.+?):(\d+):\d+:\s*\(([EW]\d+)\)\s*(.+)$")
+
+
+def find_luacheck() -> str | None:
+    env_val = os.environ.get("LUACHECK")
+    if env_val:
+        resolved = env_val if (Path(env_val).is_file() and os.access(env_val, os.X_OK)) else shutil.which(env_val)
+        if resolved:
+            return resolved
+    return shutil.which("luacheck")
+
+
+def _extract_addon_globals(root: Path, sources: dict[str, list[str]]) -> list[str]:
+    names: set[str] = set(toc_saved_variables(find_tocs(root)))
+    for lines in sources.values():
+        for line in code_lines(lines):
+            stripped = line.lstrip()
+            if stripped.startswith("local ") or stripped.startswith("return "):
+                continue
+            m = _GLOBAL_DEF_RE.match(stripped)
+            if m:
+                ident = m.group(1)
+                if ident not in ("if", "for", "while", "repeat", "until", "elseif", "else", "end", "do", "then", "function"):
+                    names.add(ident)
+    return sorted(names)
+
+
+def check_luacheck(root: Path) -> list[Finding]:
+    sources = lua_sources(root, skip_libs=True)
+    if not sources:
+        return []
+    luacheck = find_luacheck()
+    if luacheck is None:
+        return [Finding(
+            "WOWP010",
+            "warning",
+            ".",
+            "luacheck is not installed; Lua static lint checks (undefined globals, unused variables) were skipped.",
+            fix_hint="Install luacheck (for example 'apt-get install lua-check' or 'luarocks install luacheck').",
+            why_it_matters=RULE_WHY["WOWP010"],
+        )]
+    rels = sorted(sources.keys())[:MAX_LUACHECK_FILES]
+    addon_globals = _extract_addon_globals(root, sources)
+    luac_available = find_luac() is not None
+
+    import tempfile
+    cfg_lines = [
+        'std = "lua51"',
+        'ignore = {"111", "112", "212/self", "212/_", "211/_", "611", "612", "613", "614", "631"}',
+        "read_globals = {" + ", ".join(f'"{g}"' for g in WOW_READ_GLOBALS) + "}",
+        "globals = {" + ", ".join(f'"{g}"' for g in addon_globals) + "}",
+    ]
+    tmp_cfg = None
+    try:
+        fd, tmp_cfg = tempfile.mkstemp(prefix="lane-coder-luacheck-", suffix=".lua")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(cfg_lines) + "\n")
+        cmd = [
+            luacheck,
+            *rels,
+            "--no-color",
+            "--formatter",
+            "plain",
+            "--codes",
+            "--no-cache",
+            "--config",
+            tmp_cfg,
+        ]
+        try:
+            proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return [Finding(
+                "WOWP010",
+                "warning",
+                ".",
+                "luacheck timed out after 30 seconds.",
+                fix_hint="Run luacheck locally on smaller subfolders.",
+                why_it_matters=RULE_WHY["WOWP010"],
+            )]
+    finally:
+        if tmp_cfg and os.path.exists(tmp_cfg):
+            os.unlink(tmp_cfg)
+
+    findings: list[Finding] = []
+    warnings_added = 0
+    truncated_warnings = 0
+    for raw in (proc.stdout or "").splitlines():
+        m = _LUACHECK_LINE_RE.match(raw.strip())
+        if not m:
+            continue
+        rel, line_str, code, msg = m.group(1), m.group(2), m.group(3), m.group(4).strip()
+        line_no = int(line_str)
+        if code.startswith("E"):
+            # Skip E011 when luac5.1 is already running to avoid duplicate syntax error reports.
+            if code == "E011" and luac_available:
+                continue
+            findings.append(Finding(
+                "WOW012",
+                "error",
+                rel,
+                f"luacheck {code}: {msg}",
+                line=line_no,
+                fix_hint="Fix the fatal Lua error reported by luacheck.",
+                why_it_matters=RULE_WHY["WOW012"],
+            ))
+        else:
+            if warnings_added < MAX_LUACHECK_WARNINGS:
+                warnings_added += 1
+                fix = (
+                    "Check for a typo in the variable or function name, declare it as local, or verify it exists in WoW Forever."
+                    if code == "W113"
+                    else "Clean up the unused variable, shadowing, or lint warning reported by luacheck."
+                )
+                findings.append(Finding(
+                    "WOWP010",
+                    "warning",
+                    rel,
+                    f"luacheck {code}: {msg}",
+                    line=line_no,
+                    fix_hint=fix,
+                    why_it_matters=RULE_WHY["WOWP010"],
+                ))
+            else:
+                truncated_warnings += 1
+    if truncated_warnings:
+        findings.append(Finding(
+            "WOWP010",
+            "warning",
+            ".",
+            f"Plus {truncated_warnings} more luacheck warning(s) omitted to keep the report readable.",
+            fix_hint="Run luacheck locally to see the full list.",
+            why_it_matters=RULE_WHY["WOWP010"],
+        ))
+    return findings
 
 
 def check_encoding(root: Path) -> list[Finding]:
@@ -1081,11 +1343,25 @@ def _review_workspace_uncached(workspace: str | Path) -> ReviewReport:
     findings.extend(check_name_realm(root))
     findings.extend(check_encoding(root))
     findings.extend(check_advisory(root))
-    passed = not any(f.severity == "error" for f in findings)
+    findings.extend(check_luacheck(root))
+    enriched = [
+        f if f.why_it_matters else Finding(
+            rule_id=f.rule_id,
+            severity=f.severity,
+            file=f.file,
+            message=f.message,
+            line=f.line,
+            fix_hint=f.fix_hint,
+            why_it_matters=RULE_WHY.get(f.rule_id, ""),
+            lane=f.lane,
+        )
+        for f in findings
+    ]
+    passed = not any(f.severity == "error" for f in enriched)
     return ReviewReport(
         lane=LANE_NAME,
         workspace=str(root),
         passed=passed,
-        findings=findings,
+        findings=enriched,
         checks_run=HARD_RULES + ADVISORY_RULES,
     )

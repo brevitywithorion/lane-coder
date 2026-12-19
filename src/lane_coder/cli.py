@@ -9,7 +9,7 @@ from pathlib import Path
 
 from lane_coder import __version__
 from lane_coder.agent import CodingAgent, tool_sequence
-from lane_coder.lanes import LaneLoader
+from lane_coder.lanes import LaneLoader, merge_reports, parse_lane_names
 from lane_coder.mcp_server import serve_stdio
 from lane_coder.providers import create_provider
 
@@ -61,17 +61,30 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_review(args: argparse.Namespace) -> int:
-    lane = _get_lane(_loader(args), args.lane)
-    if lane is None:
+    loader = _loader(args)
+    try:
+        names = parse_lane_names(args.lane)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
+    if not names:
+        print("At least one --lane is required.", file=sys.stderr)
+        return 2
+    lanes = []
+    for name in names:
+        lane = _get_lane(loader, name)
+        if lane is None:
+            return 2
+        if lane.review_fn is None:
+            print(f"Lane '{lane.name}' has no reviewer.", file=sys.stderr)
+            return 2
+        lanes.append(lane)
     workspace = Path(args.workspace)
     if not workspace.is_dir():
         print(f"Workspace is not a directory: {workspace}", file=sys.stderr)
         return 2
-    if lane.review_fn is None:
-        print(f"Lane '{lane.name}' has no reviewer.", file=sys.stderr)
-        return 2
-    report = lane.review_fn(workspace)
+    reports = [lane.review_fn(workspace) for lane in lanes]
+    report = merge_reports(reports)
     print(json.dumps(report.to_dict(), indent=2) if args.json else report.format_text())
     return 0 if report.passed else 1
 
@@ -174,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.set_defaults(func=cmd_inspect)
 
     p_review = sub.add_parser("review", help="Run a lane reviewer on a workspace.")
-    p_review.add_argument("--lane", required=True)
+    p_review.add_argument("--lane", action="append", required=True, help="Lane name (repeat or comma-separate for multiple).")
     p_review.add_argument("workspace")
     p_review.add_argument("--lanes-dir", help="Custom lanes directory.")
     p_review.add_argument("--json", action="store_true")

@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from lane_coder import __version__
-from lane_coder.lanes import LaneLoader
+from lane_coder.lanes import LaneLoader, parse_lane_names
 
 MB = 1024 * 1024
 MAX_ZIP_COMPRESSED = 15 * MB
@@ -305,11 +305,18 @@ def build_markdown(lane_title: str, report: dict[str, Any]) -> str:
 
     errors = [f for f in report["findings"] if f.get("severity") == "error"]
     warnings = [f for f in report["findings"] if f.get("severity") != "error"]
-    lines = [
+    multi_lane = len(report.get("lanes") or []) > 1
+    lines: list[str] = []
+    if not report["passed"]:
+        lines.extend([
+            "Fix only the Must-Fix issues listed below. Return complete updated files for each file you change, and do not modify unrelated code or behavior.",
+            "",
+        ])
+    lines.extend([
         f"## Code Checker report: {status}",
         f"Checker: {lane_title}",
         f"Result: {plural(len(errors), 'must-fix issue')}, {plural(len(warnings), 'optional tip')}",
-    ]
+    ])
 
     def section(title: str, items: list[dict[str, Any]]) -> None:
         lines.append("")
@@ -321,7 +328,10 @@ def build_markdown(lane_title: str, report: dict[str, Any]) -> str:
             loc = f.get("file") or "."
             if f.get("line"):
                 loc = f"{loc}:{f['line']}"
-            lines.append(f"- **{f.get('rule_id', '')}** {loc}: {f.get('message', '')}")
+            lane_tag = f"[{f['lane']}] " if multi_lane and f.get("lane") else ""
+            lines.append(f"- {lane_tag}**{f.get('rule_id', '')}** {loc}: {f.get('message', '')}")
+            if f.get("why_it_matters"):
+                lines.append(f"  - Why this matters: {f['why_it_matters']}")
             if f.get("fix_hint"):
                 lines.append(f"  - Fix: {f['fix_hint']}")
 
@@ -357,13 +367,29 @@ class ReviewService:
             raise ReviewError(400, f"Checker '{chosen}' cannot review projects.")
         return lane
 
-    def _run_review(self, lane: Any, root: Path) -> dict[str, Any]:
+    def get_lanes(self, lane: Any = None, lanes: Any = None) -> list[Any]:
+        raw = lanes if lanes is not None else lane
+        try:
+            names = parse_lane_names(raw, default=self.default_lane)
+        except ValueError:
+            raise ReviewError(400, "Unknown checker.") from None
+        if not names:
+            names = [self.default_lane]
+        if names == ["all"]:
+            all_reviewable = [item for item in self.loader.list_lanes() if item.review_fn is not None]
+            if not all_reviewable:
+                raise ReviewError(400, "No checkers available.")
+            return all_reviewable
+        return [self.get_lane(name) for name in names]
+
+    def _run_review(self, lane_specs: list[Any], root: Path) -> dict[str, Any]:
         # Reviews run in a child process with a time limit. The child never executes uploaded
         # project code (for example test suites): LANE_CODER_SKIP_PROJECT_TESTS is set for it.
         if not self._review_lock.acquire(timeout=REVIEW_LOCK_TIMEOUT_SEC):
             raise ReviewError(503, "The checker is busy. Please try again in a moment.")
+        lane_names = [spec.name for spec in lane_specs]
         try:
-            data = run_review_subprocess(self.loader.lanes_dir, lane.name, root, self.review_timeout)
+            data = run_review_subprocess(self.loader.lanes_dir, lane_names, root, self.review_timeout)
         finally:
             self._review_lock.release()
         data.pop("workspace", None)
@@ -375,21 +401,23 @@ class ReviewService:
                 item["file"] = item["file"].replace(prefix, "")
             findings.append(item)
         findings.sort(key=lambda f: (f.get("severity") != "error", str(f.get("file")), f.get("line") or 0))
+        combined_title = " + ".join(spec.title for spec in lane_specs)
         result = {
             "passed": bool(data.get("passed")),
-            "lane": lane.name,
-            "lane_title": lane.title,
+            "lane": ",".join(lane_names),
+            "lanes": lane_names,
+            "lane_title": combined_title,
             "error_count": int(data.get("error_count", 0)),
             "warning_count": int(data.get("warning_count", 0)),
             "checks_run": data.get("checks_run", []),
             "findings": findings,
         }
-        result["markdown_report"] = build_markdown(lane.title, result)
+        result["markdown_report"] = build_markdown(combined_title, result)
         return result
 
-    def review(self, *, lane: Any = None, zip_bytes: bytes | None = None, files: Any = None,
-               github_url: Any = None, branch: Any = None) -> dict[str, Any]:
-        lane_spec = self.get_lane(lane)
+    def review(self, *, lane: Any = None, lanes: Any = None, zip_bytes: bytes | None = None,
+               files: Any = None, github_url: Any = None, branch: Any = None) -> dict[str, Any]:
+        lane_specs = self.get_lanes(lane=lane, lanes=lanes)
         tmp = tempfile.TemporaryDirectory(prefix="lane-coder-review-")
         try:
             root = Path(tmp.name) / "project"
@@ -406,7 +434,7 @@ class ReviewService:
                 source = "files"
             else:
                 raise ReviewError(400, "Send a zip file, a 'files' list, or a 'github_url'.")
-            result = self._run_review(lane_spec, root)
+            result = self._run_review(lane_specs, root)
             result["source"] = source
             return result
         finally:
@@ -416,22 +444,25 @@ class ReviewService:
 REVIEW_WORKER = r"""
 import json, sys
 from pathlib import Path
-from lane_coder.lanes import LaneLoader
-lane = LaneLoader(sys.argv[1]).get(sys.argv[2])
-report = lane.review_fn(Path(sys.argv[3]))
-sys.stdout.write(json.dumps(report.to_dict()))
+from lane_coder.lanes import LaneLoader, merge_reports
+loader = LaneLoader(sys.argv[1])
+lane_names = json.loads(sys.argv[2])
+root = Path(sys.argv[3])
+reports = [loader.get(name).review_fn(root) for name in lane_names]
+sys.stdout.write(json.dumps(merge_reports(reports).to_dict()))
 """
 
 
-def run_review_subprocess(lanes_dir: Path, lane_name: str, root: Path, timeout: float) -> dict[str, Any]:
-    """Run a lane reviewer in a child process so a slow or runaway review can be stopped."""
+def run_review_subprocess(lanes_dir: Path, lane_name: str | list[str], root: Path, timeout: float) -> dict[str, Any]:
+    """Run one or more lane reviewers in a child process so a slow or runaway review can be stopped."""
+    lane_names = [lane_name] if isinstance(lane_name, str) else list(lane_name)
     env = dict(os.environ)
     env["LANE_CODER_SKIP_PROJECT_TESTS"] = "1"
     src_dir = str(Path(__file__).resolve().parents[1])
     env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     try:
         proc = subprocess.run(
-            [sys.executable, "-c", REVIEW_WORKER, str(lanes_dir), lane_name, str(root)],
+            [sys.executable, "-c", REVIEW_WORKER, str(lanes_dir), json.dumps(lane_names), str(root)],
             capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL,
         )
     except subprocess.TimeoutExpired:
@@ -470,7 +501,8 @@ REMOTE_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "lane": {"type": "string", "description": "Lane name. Defaults to the server default."},
+                "lane": {"type": "string", "description": "Lane name, or comma-separated lane names. Defaults to the server default."},
+                "lanes": {"type": "array", "items": {"type": "string"}, "description": "Optional list of lane names to run together and merge."},
                 "files": {
                     "type": "array",
                     "description": "Project files with relative paths and text content.",
@@ -555,7 +587,7 @@ def _call_remote_tool(service: ReviewService, name: Any, args: dict[str, Any]) -
             raise ReviewError(400, "Provide 'files' or 'github_url'.")
         if files is not None and github_url is not None:
             raise ReviewError(400, "Provide either 'files' or 'github_url', not both.")
-        return service.review(lane=args.get("lane"), files=files, github_url=github_url, branch=args.get("branch"))
+        return service.review(lane=args.get("lane"), lanes=args.get("lanes"), files=files, github_url=github_url, branch=args.get("branch"))
     raise ReviewError(404, f"Unknown tool: {name}")
 
 
@@ -617,8 +649,11 @@ INDEX_HTML = r"""<!doctype html>
   .pill { font-size:.78rem; font-weight:700; padding: 2px 9px; border-radius: 999px; background:#fdecea; color: var(--err); }
   .finding.warning .pill { background: var(--tip-bg); color: var(--tip); }
   .loc { font-family: ui-monospace, Menlo, Consolas, monospace; font-size:.88rem; color: var(--muted); }
-  .fix { margin-top: 6px; font-size: .93rem; }
+  .why { margin-top: 5px; font-size: .91rem; color: #3d4860; }
+  .why b { color: #2a3447; }
+  .fix { margin-top: 5px; font-size: .93rem; }
   .fix b { color: var(--ok); }
+  .lane-badge { font-size: .74rem; padding: 2px 7px; border-radius: 999px; background: #eef1f7; color: #475467; }
   .none { color: var(--muted); }
   footer { margin-top: 30px; color: var(--muted); font-size: .88rem; }
   footer code { background:#eef1f7; padding: 1px 6px; border-radius: 6px; }
@@ -680,7 +715,7 @@ INDEX_HTML = r"""<!doctype html>
   <footer>
     <details>
       <summary>For developers and AI agents</summary>
-      <p>HTTP API: <code>POST <span class="origin"></span>/api/review</code> with a zip body (<code>Content-Type: application/zip</code>) or JSON <code>{"files": [{"path": "...", "content": "..."}]}</code> or <code>{"github_url": "https://github.com/owner/repo"}</code>. Add <code>?lane=NAME</code> to pick a checker.</p>
+      <p>HTTP API: <code>POST <span class="origin"></span>/api/review</code> with a zip body (<code>Content-Type: application/zip</code>) or JSON <code>{"files": [{"path": "...", "content": "..."}]}</code> or <code>{"github_url": "https://github.com/owner/repo"}</code>. Add <code>?lane=NAME</code> (or <code>?lane=a,b</code> / JSON <code>"lanes": ["a", "b"]</code>) to pick one or more checkers.</p>
       <p>Remote MCP (Streamable HTTP): <code>POST <span class="origin"></span>/mcp</code> with tools <code>list_lanes</code>, <code>inspect_lane</code>, and <code>review_files</code>.</p>
       <p>Available checkers: <a href="/api/lanes">/api/lanes</a></p>
     </details>
@@ -696,7 +731,11 @@ INDEX_HTML = r"""<!doctype html>
   var state = { tab: "drop", zip: null, files: null };
   var $ = function (id) { return document.getElementById(id); };
 
+  var allNames = lanes.map(function (l) { return l.name; }).join(",");
   function activeLane() {
+    if (lane && lane.indexOf(",") !== -1) {
+      return { title: "Combined Checkers", description: "Runs all selected checkers together and merges the report card." };
+    }
     for (var i = 0; i < lanes.length; i++) { if (lanes[i].name === lane) return lanes[i]; }
     return lanes[0] || { title: "", description: "" };
   }
@@ -713,6 +752,18 @@ INDEX_HTML = r"""<!doctype html>
       if (l.name === lane) o.selected = true;
       sel.appendChild(o);
     });
+    var allOpt = document.createElement("option");
+    allOpt.value = allNames;
+    allOpt.textContent = "All checkers (combined)";
+    if (lane === allNames || lane === "all") allOpt.selected = true;
+    sel.appendChild(allOpt);
+    if (lane && lane.indexOf(",") !== -1 && lane !== allNames) {
+      var customOpt = document.createElement("option");
+      customOpt.value = lane;
+      customOpt.textContent = "Custom: " + lane;
+      customOpt.selected = true;
+      sel.appendChild(customOpt);
+    }
     sel.addEventListener("change", function () { lane = sel.value; showLane(); });
     $("lane-pick").hidden = false;
   }
@@ -868,16 +919,25 @@ INDEX_HTML = r"""<!doctype html>
   function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
   function plural(n, w) { return n + " " + w + (n === 1 ? "" : "s"); }
 
-  function findingCard(f) {
+  function findingCard(f, multiLane) {
     var warn = f.severity !== "error";
     var card = el("div", "finding" + (warn ? " warning" : ""));
     var top = el("div", "top");
     top.appendChild(el("span", "pill", f.rule_id || ""));
+    if (multiLane && f.lane) {
+      top.appendChild(el("span", "lane-badge", f.lane));
+    }
     var loc = f.file || ".";
     if (f.line) loc += ":" + f.line;
     top.appendChild(el("span", "loc", loc));
     card.appendChild(top);
     card.appendChild(el("div", "", f.message || ""));
+    if (f.why_it_matters) {
+      var why = el("div", "why");
+      why.appendChild(el("b", "", "Why this matters: "));
+      why.appendChild(document.createTextNode(f.why_it_matters));
+      card.appendChild(why);
+    }
     if (f.fix_hint) {
       var fix = el("div", "fix");
       fix.appendChild(el("b", "", "How to fix: "));
@@ -911,10 +971,11 @@ INDEX_HTML = r"""<!doctype html>
     var tips = r.findings.filter(function (f) { return f.severity !== "error"; });
     box.appendChild(el("h2", "", "Must Fix (Hard Rules)"));
     if (!errors.length) box.appendChild(el("p", "none", "Nothing to fix. Nice work!"));
-    errors.forEach(function (f) { box.appendChild(findingCard(f)); });
+    var multiLane = Array.isArray(r.lanes) && r.lanes.length > 1;
+    errors.forEach(function (f) { box.appendChild(findingCard(f, multiLane)); });
     box.appendChild(el("h2", "", "Good Practice Tips (Optional)"));
     if (!tips.length) box.appendChild(el("p", "none", "No tips this time."));
-    tips.forEach(function (f) { box.appendChild(findingCard(f)); });
+    tips.forEach(function (f) { box.appendChild(findingCard(f, multiLane)); });
     box.hidden = false;
     box.scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -944,9 +1005,15 @@ def _paste_default(lane: Any) -> str:
 def render_index(service: ReviewService, requested_lane: str | None) -> str:
     lanes = service.loader.list_lanes()
     names = [lane.name for lane in lanes]
-    active = requested_lane if requested_lane in names else service.default_lane
+    active = service.default_lane
+    if requested_lane == "all" and len(names) > 1:
+        active = ",".join(names)
+    elif requested_lane:
+        parts = [p.strip() for p in requested_lane.split(",") if p.strip()]
+        if parts and all(p in names for p in parts):
+            active = ",".join(dict.fromkeys(parts))
     active_lane = next((lane for lane in lanes if lane.name == active), None)
-    title = "Code Checker" + (f" - {active_lane.title}" if active_lane else "")
+    title = "Code Checker" + (f" - {active_lane.title}" if active_lane else (" - Combined Checkers" if "," in active else ""))
     payload = {
         "active": active,
         "default": service.default_lane,
@@ -1079,12 +1146,13 @@ class ReviewHandler(BaseHTTPRequestHandler):
     def _handle_review(self, query: dict[str, list[str]]) -> None:
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         lane: Any = (query.get("lane") or [None])[0]
+        lanes: Any = (query.get("lanes") or [None])[0]
         service = self.server.service
         if ctype in ("application/zip", "application/x-zip-compressed", "application/octet-stream"):
             body = self._read_body(MAX_ZIP_COMPRESSED)
             if not body:
                 raise ReviewError(400, "The zip upload was empty.")
-            result = service.review(lane=lane, zip_bytes=body)
+            result = service.review(lane=lane, lanes=lanes, zip_bytes=body)
         elif ctype in ("application/json", ""):
             body = self._read_body(MAX_JSON_BODY)
             try:
@@ -1093,13 +1161,14 @@ class ReviewHandler(BaseHTTPRequestHandler):
                 raise ReviewError(400, "The request body is not valid JSON.") from None
             if not isinstance(payload, dict):
                 raise ReviewError(400, "The JSON body must be an object.")
-            lane = payload.get("lane") or lane
+            lane = payload.get("lane") if payload.get("lane") is not None else lane
+            lanes = payload.get("lanes") if payload.get("lanes") is not None else lanes
             if payload.get("github_url") is not None:
                 if payload.get("files") is not None:
                     raise ReviewError(400, "Send either 'files' or 'github_url', not both.")
-                result = service.review(lane=lane, github_url=payload.get("github_url"), branch=payload.get("branch"))
+                result = service.review(lane=lane, lanes=lanes, github_url=payload.get("github_url"), branch=payload.get("branch"))
             elif payload.get("files") is not None:
-                result = service.review(lane=lane, files=payload.get("files"))
+                result = service.review(lane=lane, lanes=lanes, files=payload.get("files"))
             else:
                 raise ReviewError(400, "Send a 'files' list or a 'github_url'.")
         else:

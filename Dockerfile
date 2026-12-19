@@ -6,9 +6,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# lua5.1 provides luac5.1 for Lua syntax checks; git is used for shallow GitHub clones.
+# lua5.1 provides luac5.1, lua-check provides luacheck, and git is used for shallow GitHub clones.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends lua5.1 git \
+    && apt-get install -y --no-install-recommends lua5.1 lua-check git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -16,7 +16,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY lanes ./lanes
 
-RUN pip install --no-cache-dir . \
+RUN pip install --no-cache-dir . ruff \
     && useradd --create-home --shell /usr/sbin/nologin appuser \
     && chown -R appuser:appuser /app
 

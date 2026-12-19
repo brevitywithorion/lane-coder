@@ -31,7 +31,7 @@ def test_general_python_buggy_fixture_flags_syntax():
 def test_general_python_valid_fixture_passes():
     report = LOADER.get("general-python").review_fn(FIXTURES / "python-valid")
     assert report.passed, report.format_text()
-    assert report.checks_run == ["PY001", "PY002", "PY003"]
+    assert report.checks_run == ["PY001", "PY002", "PY003", "PY004", "PYP001"]
 
 
 def test_general_python_secret_scan(tmp_path: Path):

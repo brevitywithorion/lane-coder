@@ -8,9 +8,17 @@ from typing import Any
 
 import yaml
 
-from lane_coder.lanes.models import Finding, LaneSpec, ReviewReport
+from lane_coder.lanes.models import Finding, LaneSpec, ReviewReport, merge_reports, parse_lane_names
 
-__all__ = ["Finding", "LaneLoader", "LaneSpec", "ReviewReport", "default_lanes_dir"]
+__all__ = [
+    "Finding",
+    "LaneLoader",
+    "LaneSpec",
+    "ReviewReport",
+    "default_lanes_dir",
+    "merge_reports",
+    "parse_lane_names",
+]
 
 
 def default_lanes_dir() -> Path:
