@@ -687,7 +687,7 @@ INDEX_HTML = r"""<!doctype html>
   </footer>
 </main>
 
-<script id="lane-data" type="application/json">__LANE_DATA__<\/script>
+<script id="lane-data" type="application/json">__LANE_DATA__</script>
 <script>
 (function () {
   var data = JSON.parse(document.getElementById("lane-data").textContent);
@@ -789,10 +789,16 @@ INDEX_HTML = r"""<!doctype html>
       for (var i = 0; i < children.length; i++) { await walkEntry(children[i], prefix + entry.name + "/", out); }
     }
   }
+  // Keep a file dropped anywhere outside the dashed box from navigating the browser away.
+  ["dragover", "drop"].forEach(function (ev) {
+    window.addEventListener(ev, function (e) { e.preventDefault(); });
+  });
+
   var drop = $("drop");
   ["dragenter", "dragover"].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.add("over"); }); });
   ["dragleave", "drop"].forEach(function (ev) { drop.addEventListener(ev, function (e) { e.preventDefault(); drop.classList.remove("over"); }); });
   drop.addEventListener("drop", async function (e) {
+    e.preventDefault();
     var dt = e.dataTransfer;
     var entries = [];
     if (dt.items) {
@@ -919,7 +925,7 @@ INDEX_HTML = r"""<!doctype html>
     document.body.removeChild(ta);
   }
 })();
-<\/script>
+</script>
 </body>
 </html>
 """

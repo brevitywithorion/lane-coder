@@ -300,3 +300,37 @@ def test_temp_dirs_cleaned(client: Client, tmp_path, monkeypatch):
     client.request("/api/review", buf.getvalue(), "application/zip")
     assert list(tmp_path.iterdir()) == []
 
+
+
+def test_index_script_tags_run_in_browser(client: Client, tmp_path):
+    """Regression: literal '<\\/script>' in the raw HTML string left the JSON data block
+    unclosed, so the browser swallowed the page script and no buttons worked."""
+    import re
+    import shutil
+    import subprocess
+
+    status, body, _ = client.request("/")
+    page = body.decode()
+    assert status == 200
+    assert "<\\/script>" not in page
+
+    data_blocks = re.findall(r'<script id="lane-data" type="application/json">(.*?)</script>', page, re.S)
+    assert len(data_blocks) == 1
+    data = json.loads(data_blocks[0])
+    assert "active" in data and "lanes" in data
+
+    main_blocks = re.findall(r"<script>(.*?)</script>", page, re.S)
+    assert len(main_blocks) == 1
+    js = main_blocks[0]
+    assert "</script" not in js and "lane-data" in js
+    # Exactly two opening script tags and two closing ones, each block closed normally.
+    assert len(re.findall(r"<script\b", page)) == 2
+    assert page.count("</script>") == 2
+    assert 'window.addEventListener' in js and '"dragover", "drop"' in js
+
+    node = shutil.which("node")
+    if node:
+        js_file = tmp_path / "page.js"
+        js_file.write_text(js)
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
